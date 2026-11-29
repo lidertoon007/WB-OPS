@@ -24,13 +24,14 @@ window.WBOPSTransfer = (() => {
     root.className = 'panel rv-page tr-page';
     root.innerHTML = `<div class="db-head"><h2>Перенос карточек</h2><span class="muted db-fresh">Впишите артикул — карточка со всеми данными переедет в другой кабинет</span></div>
       <section class="tr-box" data-form></section>
+      <section class="tr-box" data-photos></section>
       <section class="tr-box tr-settings" data-settings hidden></section>
       <section data-run></section>
       <section class="tr-history" data-history></section>`;
     try {
       [st.cabinets, st.settings, st.history] = await Promise.all([api('/api/transfer/cabinets'), api('/api/transfer/settings'), api('/api/transfer/runs')]);
     } catch (e) { root.querySelector('[data-form]').innerHTML = `<p class="rv-error">${esc(e.message)}</p>`; return; }
-    drawForm(); drawSettings(); drawHistory();
+    drawForm(); drawPhotoForm(); drawSettings(); drawHistory();
     const live = st.history.find(h => h.status === 'running');
     if (live) openRun(live.id);
   }
@@ -38,6 +39,67 @@ window.WBOPSTransfer = (() => {
   function cabOption(c, cur, other) {
     const label = `${MP[c.marketplace]?.t || c.marketplace} · ${c.name}${c.ready ? '' : ` — ${c.reason}`}`;
     return `<option value="${esc(c.id)}" ${c.id === cur ? 'selected' : ''} ${c.ready && c.id !== other ? '' : 'disabled'}>${esc(label)}</option>`;
+  }
+  function drawPhotoForm() {
+    const box = root.querySelector('[data-photos]');
+    box.innerHTML = `<details><summary>Заменить фото WB → Ozon</summary><p>Замена всех обычных фотографий существующих товаров. Первое фото WB станет главным; порядок сохраняется. Цены, характеристики, размеры, декларации и видео не меняются. Товары не создаются.</p>
+      <label>Кабинет WB<select data-photo-source>${st.cabinets.filter(c => c.marketplace === 'wildberries').map(c => cabOption(c, '', '')).join('')}</select></label>
+      <label>Артикул WB или nmID<input data-photo-article></label>
+      <label>Кабинет Ozon<select data-photo-target>${st.cabinets.filter(c => c.marketplace === 'ozon').map(c => cabOption(c, '', '')).join('')}</select></label>
+      <label>Точные offer_id получателей (по одному в строке)<textarea data-photo-offers rows="3"></textarea></label>
+      <button class="btn secondary" data-photo-preview>Предпросмотр замены фото</button><div data-photo-result role="status"></div></details>`;
+    let preview = null, epoch = 0, previewPending = false, applyPending = false;
+    const output = box.querySelector('[data-photo-result]');
+    const inputs = [...box.querySelectorAll('input,textarea,select')];
+    const previewButton = box.querySelector('[data-photo-preview]');
+    const validForm = () => {
+      const source = box.querySelector('[data-photo-source]').value;
+      const target = box.querySelector('[data-photo-target]').value;
+      return st.cabinets.some(c => c.id === source && c.ready && c.marketplace === 'wildberries') &&
+        st.cabinets.some(c => c.id === target && c.ready && c.marketplace === 'ozon') &&
+        !!box.querySelector('[data-photo-article]').value.trim() &&
+        box.querySelector('[data-photo-offers]').value.split(/\r?\n/).some(s => s.trim());
+    };
+    const syncControls = () => {
+      inputs.forEach(el => { el.disabled = applyPending; });
+      previewButton.disabled = previewPending || applyPending || !validForm();
+    };
+    const gallery = photos => photos == null ? '<p>Текущие фото недоступны</p>' : photos.map((url, i) => /^https:\/\//i.test(url) ? `<figure style="display:inline-block;margin:5px"><img src="${esc(url)}" alt="Фото ${i + 1}" style="width:100px;height:120px;object-fit:contain" loading="lazy" referrerpolicy="no-referrer"><figcaption>${i + 1}</figcaption></figure>` : '').join('');
+    const draw = () => {
+      const p = preview;
+      const viewEpoch = epoch;
+      output.innerHTML = `<h3>Источник: ${esc(p.snapshot.title)} · WB ${esc(p.snapshot.nm_id)} · ${esc(p.snapshot.vendor_code)}</h3>${gallery(p.snapshot.photos)}
+        <p><a class="btn secondary" href="/api/transfer/photos/${encodeURIComponent(p.id)}/jpg.zip" download>Скачать ZIP JPG для ручной загрузки</a></p><p>Архив содержит JPG в порядке WB (01.jpg — главное фото) и список получателей. После скачивания загрузите JPG вручную в существующие карточки Ozon. Само скачивание ничего в Ozon не меняет.</p>
+        ${(p.snapshot.api_blockers || []).map(reason => `<p class="db-note">${esc(reason)}</p>`).join('')}
+        ${p.snapshot.targets.map(t => `<h4>${esc(t.offer_id)} · ${esc(t.title)} · product_id ${esc(t.product_id)}</h4>${gallery(t.photos)}`).join('')}
+        ${p.state === 'preview' ? (p.snapshot.api_supported === false ? '<p>Автоматическая замена недоступна. Используйте ZIP JPG для ручной загрузки.</p>' : '<p><label><input type="checkbox" data-photo-confirm> Подтверждаю замену ВСЕХ обычных фото у перечисленных товаров изображениями WB выше.</label></p><button class="btn" data-photo-apply disabled>Заменить фото у этих товаров</button>') : `<p>Результат отдельно по каждому товару:</p>${p.results.map(r => `<p><b>${esc(r.offer_id)}</b>: ${esc(r.state)} — ${esc(r.message)}</p>`).join('')}<button class="btn secondary" data-photo-status>Проверить обработку в Ozon</button><p>${esc(p.status_message || '')}</p><pre style="white-space:pre-wrap">${esc(p.processing_info ? JSON.stringify(p.processing_info, null, 2) : '')}</pre>`}`;
+      const apply = output.querySelector('[data-photo-apply]');
+      if (apply) {
+        const checkbox = output.querySelector('[data-photo-confirm]');
+        checkbox.onchange = e => { apply.disabled = applyPending || !e.target.checked; };
+        apply.onclick = async () => {
+          if (applyPending || apply.disabled || !checkbox.checked || preview !== p || epoch !== viewEpoch) return;
+          applyPending = true; apply.disabled = true; checkbox.disabled = true; syncControls();
+          try { const result = await api(`/api/transfer/photos/${p.id}/apply`, {method: 'POST', body: {confirmed: true}}); if (epoch !== viewEpoch) return; preview = result; draw(); }
+          catch (e) { if (epoch !== viewEpoch) return; output.textContent = e.message + ' При потере связи не повторяйте отправку. Откройте проверку статуса.'; const b = document.createElement('button'); b.textContent = 'Проверить статус'; b.onclick = async () => { try { const result = await api(`/api/transfer/photos/${p.id}`); if (epoch !== viewEpoch) return; preview = result; draw(); } catch (err) { if (epoch === viewEpoch) output.textContent = err.message; } }; output.appendChild(b); }
+          finally { applyPending = false; syncControls(); }
+        };
+      }
+      const status = output.querySelector('[data-photo-status]');
+      if (status) status.onclick = async () => { if (status.disabled || epoch !== viewEpoch) return; status.disabled = true; try { const result = await api(`/api/transfer/photos/${p.id}`); if (epoch !== viewEpoch) return; preview = result; draw(); } catch (e) { if (epoch === viewEpoch) { status.disabled = false; alert(e.message); } } };
+    };
+    inputs.forEach(el => el.oninput = el.onchange = () => { epoch++; preview = null; output.textContent = ''; syncControls(); });
+    box.querySelector('[data-photo-preview]').onclick = async e => {
+      if (previewPending || applyPending) return;
+      if (!validForm()) { output.textContent = 'Выберите готовые кабинеты WB/Ozon и заполните артикул WB и offer_id Ozon'; return; }
+      previewPending = true; preview = null;
+      const requestEpoch = ++epoch;
+      const button = e.currentTarget; button.disabled = true; output.textContent = 'Проверяю WB и существующие товары Ozon…';
+      try { const result = await api('/api/transfer/photos/preview', {method: 'POST', body: {source: box.querySelector('[data-photo-source]').value, target: box.querySelector('[data-photo-target]').value, article: box.querySelector('[data-photo-article]').value.trim(), offer_ids: box.querySelector('[data-photo-offers]').value.split(/\r?\n/).map(s => s.trim()).filter(Boolean)}}); if (epoch !== requestEpoch) return; preview = result; draw(); }
+      catch (err) { if (epoch === requestEpoch) output.textContent = err.message; }
+      finally { previewPending = false; syncControls(); }
+    };
+    syncControls();
   }
   function drawForm() {
     const box = root.querySelector('[data-form]');
@@ -121,7 +183,7 @@ window.WBOPSTransfer = (() => {
         ${forceable.length > uploadable.length ? `<button class="btn secondary" type="button" data-force title="Отправить и товары, где чего-то не хватает: площадка сама покажет ошибки">Выгрузить принудительно (${forceable.length})</button>` : ''}
         <button class="btn secondary" type="button" data-rerun title="Собрать заново с учётом выбранных категорий и дописанных значений">↻ Пересобрать</button>
         ${targetMp === 'wildberries' && count('pending') ? '<button class="btn secondary" type="button" data-finalize>Догрузить фото и цены</button>' : ''}
-        ${targetMp === 'ozon' && count('uploaded') ? '<button class="btn secondary" type="button" data-cert>Привязать декларацию</button>' : ''}
+        ${targetMp === 'ozon' && (count('uploaded') || count('pending')) ? '<button class="btn secondary" type="button" data-cert>Проверить товары и привязку декларации</button>' : ''}
         <span class="muted" data-run-state role="status"></span></div>` : ''}
       ${groups.map(groupHtml).join('')}
       <details class="tr-log"><summary>Журнал (${(r.log || []).length})</summary><pre>${esc((r.log || []).join('\n'))}</pre></details></div>`;
@@ -153,7 +215,7 @@ window.WBOPSTransfer = (() => {
           <td><b>${esc(x.offer_id || '—')}</b></td><td>${esc((x.sizes || []).join(', ') || '—')}</td>
           <td class="r">${num(x.price)}</td><td class="r">${num(x.old_price)}</td>
           <td><span class="tr-chip ${(STATUS[x.status] || ['', 'mute'])[1]}">${(STATUS[x.status] || [x.status])[0]}</span></td>
-          <td class="tr-msg">${esc([x.message, ...(x.notes || []), ...(x.status === 'missing' ? [`нет: ${(x.missing || []).join(', ')}`] : [])].filter(Boolean).join(' · '))}</td></tr>`).join('')}
+          <td class="tr-msg">${esc([x.message, x.certificate_message, ...(x.notes || []), ...(x.status === 'missing' ? [`нет: ${(x.missing || []).join(', ')}`] : [])].filter(Boolean).join(' · '))}</td></tr>`).join('')}
         </tbody></table></div>` : ''}
       ${filled.length ? `<details class="tr-filled"><summary>Перенесённые характеристики (${filled.length})</summary><dl>${filled.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc([].concat(v).join(', ').slice(0, 300))}</dd>`).join('')}</dl></details>` : ''}
     </article>`;
@@ -250,9 +312,12 @@ window.WBOPSTransfer = (() => {
       </form>
       ${savedHtml(t)}
       ${st.setTab === 'ozon' ? `<h4>Декларация соответствия для Ozon</h4>
-        <form data-cert-form class="tr-set-grid">
+        <p class="muted">Загрузите декларацию один раз и сохраните номер и даты. Перед выгрузкой сервис создаст декларацию в Ozon или найдёт существующую по реквизитам и отправит привязку к товарам. PDF существующей декларации не проверяется и не заменяется загруженным сканом. При ошибке повторите привязку; проверка Ozon выполняется отдельно. Файлы — суммарно до 10 МБ.</p><form data-cert-form class="tr-set-grid">
           <label>Название<input name="name" value="${esc(cert.name || 'Декларация соответствия')}"></label>
           <label>Номер<input name="number" value="${esc(cert.number || '')}"></label>
+          <label>Страна выдачи<input name="certificate_country" maxlength="2" value="${esc(cert.certificate_country || 'RU')}"></label>
+          <label>Стандарт<select name="accordance_type"><option value="EAEU" ${cert.accordance_type !== 'NATIONAL' ? 'selected' : ''}>ЕАЭС</option><option value="NATIONAL" ${cert.accordance_type === 'NATIONAL' ? 'selected' : ''}>Национальный</option></select></label>
+          <label>Ссылка на реестр<input name="link_to_registry" value="${esc(cert.link_to_registry || '')}"></label>
           <label>Дата выдачи<input name="issue_date" type="date" value="${esc(cert.issue_date || '')}"></label>
           <label>Действует до<input name="expire_date" type="date" value="${esc(cert.expire_date || '')}"></label>
           <div class="wide"><span class="muted">Скан: ${(s.certificate_files || []).map(f => `<span class="rnp-chip">${esc(f)} <button type="button" class="rnp-del" data-del-file="${esc(f)}" aria-label="Удалить ${esc(f)}">×</button></span>`).join(' ') || 'не загружен'}</span>
@@ -286,7 +351,7 @@ window.WBOPSTransfer = (() => {
     if (cf) {
       cf.onsubmit = async e => {
         e.preventDefault();
-        const body = {certificate: {name: cf.elements.name.value.trim(), number: cf.elements.number.value.trim(), issue_date: cf.elements.issue_date.value, expire_date: cf.elements.expire_date.value}};
+        const body = {certificate: {certificate_country: cf.elements.certificate_country.value.trim().toUpperCase(), accordance_type: cf.elements.accordance_type.value, link_to_registry: cf.elements.link_to_registry.value.trim(), name: cf.elements.name.value.trim(), number: cf.elements.number.value.trim(), issue_date: cf.elements.issue_date.value, expire_date: cf.elements.expire_date.value}};
         try { st.settings = await api('/api/transfer/settings', {method: 'PUT', body}); cf.querySelector('[data-cert-state]').textContent = 'Сохранено'; }
         catch (err) { cf.querySelector('[data-cert-state]').textContent = err.message; }
       };

@@ -58,6 +58,7 @@ from app.services.repricer import Repricer, RepricerError
 from app.services.stocks import Stocks, StocksError
 from app.services.fbs_analytics import FbsAnalytics
 from app.services.fbs_ozon import FbsOzon
+from app.services.ozon_merges import OzonMerges
 from app.services.penalties import Penalties
 from app.services.ads import AdsAnalytics
 from app.services.planfact import PlanFact, PlanFactError
@@ -72,7 +73,7 @@ settings = get_settings()
 STATIC_DIR = Path(__file__).parent / "static"
 DASHBOARD_FILE = STATIC_DIR / "dashboard.html"
 DASHBOARD_PAGES = ("workspace", "abc", "products", "cabinets", "knowledge", "analytics", "reviews", "templates", "recommendations", "settings", "ai", "import", "questions", "chats", "messengers", "profile", "finances", "unit-economics", "notifications", "team", "complaints", "nomenclature", "dashboard", "dashboard-ozon", "rnp", "transfer", "repricer", "stocks", "fbs-analytics", "penalties", "ads", "planfact", "ab", "card-comparisons")
-DASHBOARD_PAGES = (*DASHBOARD_PAGES, "wb-merges")
+DASHBOARD_PAGES = (*DASHBOARD_PAGES, "wb-merges", "ozon-merges")
 DASHBOARD_PATHS = {"/", *(f"/{page}" for page in DASHBOARD_PAGES)}
 app = FastAPI(
     title=settings.app_name,
@@ -363,7 +364,7 @@ MEMBER_OPEN = ("/api/team/me", "/api/team/logout", "/api/team/password")
 def is_owner_only(path: str, method: str) -> bool:
     if path.startswith(MEMBER_OPEN):
         return False
-    if path.startswith(OWNER_ONLY) or path in ("/finances", "/unit-economics", "/nomenclature", "/wb-merges", "/dashboard", "/dashboard-ozon", "/abc", "/rnp", "/transfer", "/repricer", "/penalties", "/ads", "/planfact", "/ab", "/card-comparisons"):
+    if path.startswith(OWNER_ONLY) or path in ("/finances", "/unit-economics", "/nomenclature", "/wb-merges", "/ozon-merges", "/dashboard", "/dashboard-ozon", "/abc", "/rnp", "/transfer", "/repricer", "/penalties", "/ads", "/planfact", "/ab", "/card-comparisons"):
         return True
     return method not in ("GET", "HEAD") and path.startswith(OWNER_ONLY_WRITE)
 
@@ -451,7 +452,7 @@ async def inject_knowledge_workspace(request: Request, call_next):
     body = b"".join([chunk async for chunk in response.body_iterator])
     html = body.decode("utf-8")
     if request.url.path in DASHBOARD_PATHS:
-        scripts = "".join(f"<script>{(STATIC_DIR / name).read_text(encoding='utf-8')}</script>" for name in ("finance.js", "unit_economics.js", "replies.js", "questions.js", "analytics.js", "settings.js", "reviews.js", "complaints.js", "products.js", "dashboard.js", "rnp.js", "transfer.js", "repricer.js", "stocks.js", "fbs.js", "fbs_ozon.js", "penalties.js", "ads.js", "planfact.js", "ab.js", "card_compare.js", "home.js", "abc.js", "router.js", "knowledge.js"))
+        scripts = "".join(f"<script>{(STATIC_DIR / name).read_text(encoding='utf-8')}</script>" for name in ("finance.js", "unit_economics.js", "replies.js", "questions.js", "analytics.js", "settings.js", "reviews.js", "complaints.js", "products.js", "ozon_merges.js", "dashboard.js", "rnp.js", "transfer.js", "repricer.js", "stocks.js", "fbs.js", "fbs_ozon.js", "penalties.js", "ads.js", "planfact.js", "ab.js", "card_compare.js", "home.js", "abc.js", "router.js", "knowledge.js"))
         html = html.replace("</body>", scripts + "</body>")
     return Response(content=html, status_code=response.status_code, headers={"content-type": "text/html; charset=utf-8"})
 
@@ -2292,6 +2293,65 @@ def _nomenclature_guard():
         raise HTTPException(409, "Сейчас пересобирается ОПиУ — дождитесь окончания и повторите")
 
 
+ozon_merges = OzonMerges(configured_cabinets, STATIC_DIR.parent / "knowledge" / "transfer")
+
+
+@app.get("/api/nomenclature/ozon-merges")
+def ozon_merge_cards_list(cabinet_id: str = ""):
+    if not cabinet_id:
+        return {"cabinets": [{"id": c.id, "name": c.name} for c in ozon_merges.accounts().values()]}
+    try:
+        return ozon_merges.cards(cabinet_id)
+    except TransferError as exc:
+        raise HTTPException(400, str(exc))
+
+
+@app.get("/api/nomenclature/ozon-merges/export")
+def ozon_merge_export(cabinet_id: str):
+    try:
+        return Response(ozon_merges.export_excel(cabinet_id), media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", headers={"Content-Disposition": 'attachment; filename="ozon_merges.xlsx"'})
+    except TransferError as exc:
+        raise HTTPException(400, str(exc))
+
+
+@app.post("/api/nomenclature/ozon-merges/excel-preview")
+async def ozon_merge_excel_preview(cabinet_id: str, file: UploadFile = File(...)):
+    content = await file.read(5 * 1024 * 1024 + 1)
+    try:
+        return await asyncio.to_thread(ozon_merges.preview_excel, cabinet_id, content)
+    except TransferError as exc:
+        raise HTTPException(400, str(exc))
+
+
+@app.post("/api/nomenclature/ozon-merges/preview")
+def ozon_merge_preview(value: dict):
+    try:
+        return ozon_merges.preview(value.get("cabinet_id"), value.get("offers"), value.get("model"))
+    except TransferError as exc:
+        raise HTTPException(400, str(exc))
+
+
+@app.post("/api/nomenclature/ozon-merges/apply")
+def ozon_merge_apply(value: dict):
+    if value.get("confirmed") is not True:
+        raise HTTPException(400, "Подтвердите изменение модели товаров")
+    try:
+        result = ozon_merges.apply(value.get("preview_id"))
+        draft_store.audit("ozon_model_update_submitted", result["cabinet_id"], str(result["task_id"]))
+        return result
+    except TransferError as exc:
+        draft_store.audit("ozon_model_update_rejected", details=str(exc))
+        raise HTTPException(400, str(exc))
+
+
+@app.post("/api/nomenclature/ozon-merges/status")
+def ozon_merge_status(value: dict):
+    try:
+        return ozon_merges.status(value.get("cabinet_id"), value.get("task_id"))
+    except TransferError as exc:
+        raise HTTPException(400, str(exc))
+
+
 @app.get("/api/nomenclature/wb-merges")
 def wb_merge_cards_list() -> dict[str, object]:
     return nomenclature.cards()
@@ -2957,6 +3017,8 @@ def rnp_delete_note(note_id: int) -> dict[str, object]:
 
 # ---------------------------------------------------------------- перенос карточек между маркетплейсами
 transfer = TransferService(draft_store, configured_cabinets)
+from app.services.transfer.photos import PhotoReplacement
+transfer_photos = PhotoReplacement(transfer)
 
 
 def _transfer_call(fn, *args, **kwargs):
@@ -2969,6 +3031,30 @@ def _transfer_call(fn, *args, **kwargs):
 @app.get("/api/transfer/cabinets")
 def transfer_cabinets() -> list[dict[str, object]]:
     return transfer.cabinet_list()
+
+
+@app.post('/api/transfer/photos/preview')
+def transfer_photos_preview(body: dict):
+    return _transfer_call(transfer_photos.preview, body.get('source'), body.get('target'), body.get('article'), body.get('offer_ids'))
+
+
+@app.post('/api/transfer/photos/{ident}/apply')
+def transfer_photos_apply(ident: str, body: dict):
+    result = _transfer_call(transfer_photos.apply, ident, body.get('confirmed'))
+    draft_store.audit('transfer_photos_apply', ident)
+    return result
+
+
+@app.get('/api/transfer/photos/{ident}')
+def transfer_photos_status(ident: str):
+    return _transfer_call(transfer_photos.status, ident)
+
+
+@app.get('/api/transfer/photos/{ident}/jpg.zip')
+def transfer_photos_zip(ident: str):
+    content = _transfer_call(transfer_photos.download_zip, ident)
+    return Response(content=content, media_type='application/zip', headers={
+        'Content-Disposition': 'attachment; filename="wb-photos-jpg.zip"', 'Cache-Control': 'no-store'})
 
 
 @app.get("/api/transfer/settings")
