@@ -4114,9 +4114,11 @@ async def finance_update(request: Request) -> dict[str, object]:
         if cabinet.casefold() not in known:
             raise HTTPException(400, f"Кабинет «{cabinet}» не найден")
         selected = known[cabinet.casefold()]
-        cabinet = selected.name
+        selected_marketplace = {"wildberries": "wb", "yandex": "ym", "ozon": "ozon"}.get(selected.marketplace)
+        # A stale display filter from another MP must not suppress this MP's accounts.
+        cabinet = selected.name if marketplace in (None, selected_marketplace) else None
         if marketplace is None:
-            marketplace = {"wildberries": "wb", "yandex": "ym", "ozon": "ozon"}.get(selected.marketplace)
+            marketplace = selected_marketplace
     project = finance_project()
     try:
         result = start_finance_report(project, mode, marketplace, cabinet)

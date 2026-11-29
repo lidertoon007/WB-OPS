@@ -919,6 +919,43 @@ def _replace_cabinets(data, extra, names):
     return data
 
 
+def _snapshot_path(mp, grain):
+    return HERE / "cache" / "normalized" / (mp["key"] + "_" + grain + ".json")
+
+
+def _snapshot_signature(mp):
+    import hashlib
+    config = HERE / mp["config"]
+    cache = (HERE / mp["script"]).parent / "cache"
+    files = sorted((str(p.relative_to(cache)), p.stat().st_size, p.stat().st_mtime_ns)
+                   for p in cache.rglob("*") if p.is_file()) if cache.exists() else []
+    return {"config": hashlib.sha256(config.read_bytes()).hexdigest() if config.exists() else None,
+            "cache": files, "month": date.today().strftime("%Y-%m")}
+
+
+def save_snapshot(mp, grain, data):
+    if not data or not data.get("cabinets"):
+        return
+    path = _snapshot_path(mp, grain)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"signature": _snapshot_signature(mp), "data": data},
+                               ensure_ascii=False), encoding="utf-8")
+
+
+def read_snapshot(mp, grain):
+    try:
+        saved = json.loads(_snapshot_path(mp, grain).read_text(encoding="utf-8"))
+        # JSON converts file tuples into lists.
+        signature = json.loads(json.dumps(_snapshot_signature(mp)))
+        if saved["signature"] == signature and saved["data"].get("cabinets"):
+            return saved["data"]
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    raise ValueError("Для " + mp["name"] + " нет актуального готового снимка. "
+                     "Один раз нажмите «Собрать из кэша», затем повторите обновление выбранного МП. "
+                     "Предыдущий отчёт сохранён.")
+
+
 def run_marketplace(mp, args, tmpdir):
     """(данные, пометка для «Контроля», строки ошибок из вывода скрипта)."""
     if not (HERE / mp["script"]).exists():
@@ -928,6 +965,12 @@ def run_marketplace(mp, args, tmpdir):
     # Период загрузки задают конфиги маркетплейсов (там же ключи кэша); месяцы для свода отбирает оркестратор.
     cache_for = {k.strip().lower() for k in (args.cache_for or "").split(",") if k.strip()}
     from_cache = args.from_cache or mp["key"] in cache_for
+    if mp["key"] in cache_for:
+        if not enabled_accounts(mp):
+            return None, "маркетплейс не настроен", []
+        data = read_snapshot(mp, args.grain)
+        print(f"  {mp['name']}: сохранённый снимок, без запуска загрузчика", flush=True)
+        return data, "сохранённый снимок", []
     accounts = enabled_accounts(mp)
     selected = _cabinet_names(mp, args.cabinet)
     if args.cabinet and not selected:
@@ -988,6 +1031,7 @@ def run_marketplace(mp, args, tmpdir):
         notes.append("нет данных (подробности в выводе выше)")
     elif lost:
         notes.append("нет в отчёте кабинетов: " + ", ".join(lost))
+    save_snapshot(mp, args.grain, data)
     return data, "; ".join(notes), list(dict.fromkeys(errors))
 
 
@@ -1079,6 +1123,11 @@ def load_daily_dumps(args, first_day):
             script = HERE / mp["script"]
             if (only and mp["key"] not in only) or not script.exists() or not (HERE / mp["config"]).exists():
                 continue
+            if mp["key"] in {k.strip() for k in (args.cache_for or "").split(",")}:
+                if not enabled_accounts(mp):
+                    continue
+                dumps.append(day_slice(read_snapshot(mp, "day"), first_day))
+                continue
             dump = Path(tmp) / f"{mp['key']}_day.json"
             cmd = script_cmd(mp, dump, True, "day",
                              to_current=True)
@@ -1089,6 +1138,7 @@ def load_daily_dumps(args, first_day):
                 print(f"  {mp['name']}: дневные данные из кэша не получены")
                 continue
             if data.get("cabinets"):
+                save_snapshot(mp, "day", data)
                 dumps.append(day_slice(data, first_day))
     return dumps
 
@@ -2619,6 +2669,12 @@ def main():
                 sys.exit(f"Месяц юнит-экономики «{args.unit_month}» не понят — нужно ГГГГ-ММ, например 2026-09")
             args.unit_month = f"{m.group(2)}-{int(m.group(1)):02d}"
 
+    # Validate every reused snapshot before any selected marketplace contacts its API.
+    for mp in MARKETPLACES:
+        if mp["key"] in {k.strip() for k in (args.cache_for or "").split(",")} and (HERE / mp["config"]).exists() and enabled_accounts(mp):
+            read_snapshot(mp, args.grain)
+            if args.grain == "month" and not args.only_unit:
+                read_snapshot(mp, "day")
     only = {s.strip().lower() for s in args.only.split(",")} if args.only else None
     dumps, notes, script_errors, day_dumps = [], {}, {}, []
     fc_first_day = (date.today() - timedelta(days=FORECAST_DAYS_BACK)).isoformat()
