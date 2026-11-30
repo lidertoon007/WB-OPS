@@ -48,7 +48,7 @@ test('each editable field invalidates an in-flight preview before success arrive
     await work;
     assert.equal(h.output.innerHTML, '', name);
     assert.equal(h.output.textContent, '', name);
-    assert.equal(h.button.disabled, false);
+    assert.equal(h.button.disabled, name === 'source' || name === 'target', name);
   }
 });
 
