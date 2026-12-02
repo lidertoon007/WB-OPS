@@ -30,6 +30,7 @@
     knowledge:       {path: '/knowledge',       title: 'База знаний', sub: 'Знания о товарах и магазине для ответов', show: ['knowledge', 'knowledgeHubPanel']},
     analytics:       {path: '/analytics',       title: 'Аналитика и отчёты', sub: 'Отзывы, вопросы и чаты: динамика, теги, тренды и отчёты по товарам', show: ['analytics']},
     reviews:         {path: '/reviews',         title: 'Все отзывы', sub: 'Ответы покупателям: проверка, правка и отправка', show: ['reviewsPage']},
+    'reviews-ozon':  {path: '/reviews/ozon', title: 'Отзывы Ozon', sub: 'Ответы покупателям: проверка, правка и отправка', show: ['ozonReviewsPage']},
     complaints:      {path: '/complaints',      title: 'Очередь жалоб', sub: 'Жалобы на отзывы 1–2★: основания, подготовка и отправка в WB', show: ['complaintsPage']},
     templates:       {path: '/templates',       title: 'Шаблоны ответов', sub: 'Индивидуальные ответы на отзывы, фразы и шаблоны', show: ['reviewRepliesPanel', 'templatePanel', 'customTemplatesPanel']},
     recommendations: {path: '/recommendations', title: 'Рекомендации товаров', sub: 'Какие товары предлагать в ответах', show: ['recommendationsPanel']},
@@ -45,7 +46,7 @@
     finances:        {path: '/finances',        title: 'Финансы', sub: 'ОПиУ по всем маркетплейсам и кабинетам', show: ['finances']},
     'unit-economics': {path: '/unit-economics',  title: 'Фактическая юнит-экономика', sub: 'Продажи, расходы и прибыль по артикулам и кабинетам', show: ['unitEconomics']},
   };
-  const SENDS = new Set(['workspace', 'reviews', 'complaints', 'questions', 'chats', 'messengers', 'templates', 'settings', 'ai', 'import']);
+  const SENDS = new Set(['workspace', 'reviews', 'reviews-ozon', 'complaints', 'questions', 'chats', 'messengers', 'templates', 'settings', 'ai', 'import']);
   const byPath = Object.fromEntries(Object.entries(PAGES).map(([k, v]) => [v.path, k]));
   // Сводка по магазинам — только владельцу: сотрудник на «Главной» видит рабочую очередь
   const currentPage = () => { const p = byPath[location.pathname.replace(/\/+$/, '') || '/'] || 'home';
@@ -155,6 +156,11 @@
     if (window.WBOPSReviews) window.WBOPSReviews.render(s);
     else s.innerHTML = '<p class="muted">Не загрузился модуль reviews.js.</p>';
   };
+  const ozonReviewsPage = () => {
+    const s = section('ozonReviewsPage', '');
+    if (window.WBOPSOzonReviews) window.WBOPSOzonReviews.render(s);
+    else s.innerHTML = '<p class="rv-error">Не загрузился модуль отзывов Ozon.</p>';
+  };
   const questionsPage = () => {
     const s = section('questionsPage', '');
     const legacy = document.getElementById('questionsPanel');
@@ -262,7 +268,7 @@
     if (window.WBOPSCardCompare) window.WBOPSCardCompare.render(s);
     else s.innerHTML = '<p class="muted">Не загрузился модуль сравнения карточек.</p>';
   };
-  const rendered = {home: homePage, abc: abcPage, ab: abPage, 'card-comparisons': cardComparisonsPage, planfact: planfactPage, ads: adsPage, penalties: penaltiesPage, 'fbs-analytics': fbsPage, stocks: stocksPage, repricer: repricerPage, transfer: transferPage, rnp: rnpPage, dashboard: dashboardPage, 'dashboard-ozon': ozonDashboardPage, nomenclature: nomenclaturePage, complaints: complaintsPage, reviews: reviewsPage, questions: questionsPage, cabinets: settingsPage('cabinets', 'cabinets'), notifications: settingsPage('notificationsSettings', 'notifications'), team: settingsPage('team', 'team'), analytics: renderAnalytics, import: renderImport, profile: renderProfile, messengers: renderMessengers, finances: renderFinances,
+  const rendered = {home: homePage, abc: abcPage, ab: abPage, 'card-comparisons': cardComparisonsPage, planfact: planfactPage, ads: adsPage, penalties: penaltiesPage, 'fbs-analytics': fbsPage, stocks: stocksPage, repricer: repricerPage, transfer: transferPage, rnp: rnpPage, dashboard: dashboardPage, 'dashboard-ozon': ozonDashboardPage, nomenclature: nomenclaturePage, complaints: complaintsPage, reviews: reviewsPage, 'reviews-ozon': ozonReviewsPage, questions: questionsPage, cabinets: settingsPage('cabinets', 'cabinets'), notifications: settingsPage('notificationsSettings', 'notifications'), team: settingsPage('team', 'team'), analytics: renderAnalytics, import: renderImport, profile: renderProfile, messengers: renderMessengers, finances: renderFinances,
     'unit-economics': renderUnitEconomics};
   rendered['wb-merges'] = () => {
     const s = section('wbMergesPage', '');
@@ -355,6 +361,11 @@
       allReviews.after(sub(q, 'Все вопросы'));
       if (chats) q.after(sub(chats, 'Чаты с покупателями'));
       if (qTitle) qTitle.remove();
+    }
+    if (allReviews && !nav.querySelector('a[data-nav="reviews-ozon"]')) {
+      const ozon = document.createElement('a');
+      ozon.href = '/reviews/ozon'; ozon.dataset.nav = 'reviews-ozon';
+      allReviews.after(sub(ozon, 'Отзывы Ozon'));
     }
     // База знаний — подпункт «Личного кабинета», после «Моя команда»
     const team = nav.querySelector('a[data-nav="team"]'), kb = nav.querySelector('a[data-nav="knowledge"]');

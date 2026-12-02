@@ -47,7 +47,7 @@ class ComplaintService:
         )
 
     def evaluate(self, item: InboxItem) -> ComplaintCase | None:
-        if item.item_type != ItemType.REVIEW or item.rating not in (1, 2):
+        if item.marketplace != "wildberries" or item.item_type != ItemType.REVIEW or item.rating not in (1, 2):
             return None
         text = item.text.strip()
         checklist = [

@@ -7,7 +7,13 @@ rem Считать экземпляр актуальным только если
 powershell -NoProfile -Command "try { $wbHealth = Invoke-WebRequest -UseBasicParsing -Uri 'http://127.0.0.1:8000/health' -TimeoutSec 2; if ($wbHealth.StatusCode -eq 200) { try { $wbMerges = Invoke-WebRequest -UseBasicParsing -Uri 'http://127.0.0.1:8000/api/nomenclature/wb-merges' -TimeoutSec 2; if ($wbMerges.StatusCode -eq 200) { exit 0 } } catch {}; exit 2 } } catch {}; exit 1" >nul 2>&1
 if not errorlevel 1 (
     echo WB OPS уже работает: http://127.0.0.1:8000
-    echo Повторный запуск не требуется.
+    echo Открываю панель в браузере.
+    start "" "http://127.0.0.1:8000/"
+    if errorlevel 1 (
+        echo Не удалось открыть браузер. Откройте адрес выше вручную.
+        pause
+        exit /b 1
+    )
     exit /b 0
 )
 if errorlevel 2 (

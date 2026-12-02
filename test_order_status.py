@@ -7,6 +7,10 @@ from pathlib import Path
 from app.models import InboxItem, ItemType, OrderStatus
 from app.services.replies import ReplyService
 from app.services.templates import TemplateStore
+from app.services.product_knowledge import ProductKnowledge
+from app.services.product_models import ProductModels
+from app.services.question_composer import QuestionComposer
+from app.services.review_composer import PhraseStore, ReviewComposer
 from app.services.wb_client import WBFeedbackClient
 from app.storage import DraftStore
 
@@ -17,11 +21,15 @@ class NoKnowledge:
 class StatusTests(unittest.TestCase):
     """Режим «Шаблоны» (старое поведение)."""
     def setUp(self):
-        # Isolated default templates: tests must not depend on the operator's edits.
+        # All editable facts and phrases belong to this fixture, not the operator.
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.service = ReplyService(NoKnowledge(), templates=TemplateStore(str(Path(self.temp.name) / "templates.json")),
-                                    review_mode="templates", question_mode="templates")
+        root = Path(self.temp.name)
+        products = ProductKnowledge(str(root / "products.json"))
+        self.service = ReplyService(NoKnowledge(), products=products, templates=TemplateStore(str(root / "templates.json")),
+                                    review_mode="templates", question_mode="templates",
+                                    composer=ReviewComposer(PhraseStore(str(root / "review_phrases.json"))),
+                                    question_composer=QuestionComposer(ProductModels(str(root / "models.json")), products=products))
 
     def item(self, status="notSpecified", text="Джинсы мужу понравились.", rating=5, id="test"):
         return InboxItem(id=id, cabinet_id="main", item_type="review", text=text, rating=rating, order_status=status)
@@ -124,7 +132,11 @@ class IndividualSafetyTests(StatusTests):
 
     def test_question_unchanged(self):
         item = InboxItem(id="q", cabinet_id="main", item_type="question", text="Есть размер 50?")
-        self.assertIn("следите за наличием", self.service.draft(item).text)
+        # Current individual guidance checks the live card and avoids promising stock.
+        draft = self.service.draft(item)
+        self.assertEqual(draft.source, "individual")
+        self.assertIn("актуальное наличие нужного размера в карточке товара", draft.text)
+        self.assertIn("точную дату появления конкретного размера пока назвать нельзя", draft.text)
 
     # Тексты благодарности в индивидуальном режиме другие — проверяем смысл, а не формулировку
     def test_positive_refusal_screenshot(self):
