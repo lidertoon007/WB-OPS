@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import threading
 import time
@@ -87,7 +88,13 @@ class TransferService:
         if "offer_id_rename" in patch:
             cur["offer_id_rename"] = {str(k).strip(): str(v).strip() for k, v in (patch["offer_id_rename"] or {}).items() if str(k).strip() and str(v).strip()}
         if "certificate" in patch:
-            cur["certificate"] = {**cur.get("certificate", {}), **(patch["certificate"] or {})}
+            old = cur.get("certificate", {})
+            changed = any(old.get(k) != v for k, v in (patch["certificate"] or {}).items())
+            cur["certificate"] = {**old, **(patch["certificate"] or {})}
+            if changed:
+                cur["certificate"].pop("certificate_id", None)
+                cur["certificate"].pop("cabinet_ids", None)
+                cur["certificate"].pop("cabinet_reused", None)
         return self.save_settings(cur)
 
     def set_category(self, target_mp: str, source_key: str, category: dict | None):
@@ -149,7 +156,7 @@ class TransferService:
                 raise TransferError("Уже идёт перенос — дождитесь окончания")
             job = {"id": uuid.uuid4().hex[:12], "kind": kind, "status": "running", "created_at": datetime.now(timezone.utc).isoformat(),
                    "source_id": source.id, "target_id": target.id, "source_title": f"{MP_TITLES[source.marketplace]} · {source.name}",
-                   "target_title": f"{MP_TITLES[target.marketplace]} · {target.name}", "target_mp": target.marketplace,
+                   "target_title": f"{MP_TITLES[target.marketplace]} · {target.name}", "target_mp": target.marketplace, "source_mp": source.marketplace,
                    "articles": articles, "items": [], "log": [], "progress": [0, max(1, len(articles))], "author": author}
             self.jobs[job["id"]] = job
             return job
@@ -243,7 +250,9 @@ class TransferService:
             if card["source_mp"] == tgt.mp and isinstance(v.get("id"), str):
                 offer_id = v["id"]
             else:
-                offer_id = clean_offer_id(f"{vendor}_{v['size']}" if multi and v.get("size") else vendor)
+                wb_to_ozon = card["source_mp"] == "wildberries" and tgt.mp == "ozon"
+                separator = "-" if wb_to_ozon else "_"
+                offer_id = clean_offer_id(f"{vendor}{separator}{v['size']}" if (multi or wb_to_ozon) and v.get("size") else vendor)
             it = tgt.prepare_variant(card, v, tcfg, chosen, extras, offer_id, vendor)
             rows.append({**_row(art), **meta, **it, "status": "ready" if not it["missing"] else "missing"})
         return rows
@@ -279,12 +288,26 @@ class TransferService:
         return self.public(job)
 
     def _upload(self, job, tgt, tcfg, items, log):
+        wb_to_ozon = job.get("source_mp") == "wildberries" and job["target_mp"] == "ozon"
+        if wb_to_ozon:
+            # Создать запись декларации до отправки товаров; привязка возможна позже.
+            self._certificate(job, tgt)
         log(f"Выгружаю {len(items)} шт. в {job['target_title']}…")
         results = tgt.upload(items, tcfg)
         self._apply(job, results)
         ok = sum(1 for r in results if r["status"] == "ok")
         log(f"Выгрузка завершена: создано {ok}, ошибок {sum(1 for r in results if r['status'] == 'error')}, "
             f"в обработке {sum(1 for r in results if r['status'] == 'pending')}")
+
+        if wb_to_ozon:
+            try:
+                self._bind_certificate(job, tgt)
+            except Exception as exc:
+                for item in job["items"]:
+                    if item["status"] == "uploaded" and item.get("certificate_status") != "bound":
+                        item["certificate_status"] = "error"
+                        item["certificate_message"] = str(exc)
+                log(f"Ошибка привязки декларации: {exc}. Повторите привязку без повторной выгрузки товаров")
 
     def _apply(self, job, results):
         by = {r["offer_id"]: r for r in results}
@@ -295,6 +318,8 @@ class TransferService:
                 it["message"] = r["message"]
                 if r.get("target_id"):
                     it["target_id"] = r["target_id"]
+                if r.get("task_id"):
+                    it["task_id"] = r["task_id"]
         job["progress"] = [len(results), len(results)]
 
     def finalize(self, run_id: str) -> dict:
@@ -313,26 +338,75 @@ class TransferService:
         self._save(job)
         return self.public(job)
 
+    def _certificate(self, job, tgt):
+        cfg = self.settings()
+        cert = cfg.get("certificate") or {}
+        # Любая замена/удаление файла сбрасывает ID независимо от имени файла.
+        fingerprint = hashlib.sha256()
+        for filename in self.cert_files():
+            fingerprint.update(Path(filename).name.encode("utf-8"))
+            fingerprint.update(Path(filename).read_bytes())
+        digest = fingerprint.hexdigest()
+        if cert.get("file_fingerprint") != digest:
+            cert.pop("cabinet_ids", None)
+            cert.pop("cabinet_reused", None)
+            cert.pop("certificate_id", None)
+            cert["file_fingerprint"] = digest
+        # ID сертификата принадлежит кабинету продавца.
+        cert_id = (cert.get("cabinet_ids") or {}).get(job["target_id"])
+        if not cert_id:
+            if not (cert.get("number") and cert.get("issue_date") and cert.get("expire_date")):
+                raise TransferError("Заполните номер и даты декларации в настройках переноса")
+            if not self.cert_files():
+                raise TransferError("Загрузите скан декларации в настройках переноса до выгрузки товаров")
+            cert_id = tgt.ensure_certificate(cert, self.cert_files())
+            cert.setdefault("cabinet_ids", {})[job["target_id"]] = cert_id
+            cert.setdefault("cabinet_reused", {})[job["target_id"]] = bool(getattr(tgt, "certificate_reused", False))
+            cfg["certificate"] = cert
+            self.save_settings(cfg)
+        if (cert.get("cabinet_reused") or {}).get(job["target_id"]):
+            self._log(job, f"Используется существующая декларация Ozon {cert_id}: её PDF не проверен и не заменён загруженным сканом")
+        return cert_id
+
+    def _bind_certificate(self, job, tgt):
+        cert_id = self._certificate(job, tgt)
+        items = [i for i in job["items"] if i["status"] == "uploaded" and i.get("certificate_id") != cert_id]
+        if not items:
+            return
+        tgt.bind_certificate({"certificate_id": cert_id}, [i["offer_id"] for i in items], [])
+        for item in items:
+            item["certificate_id"] = cert_id
+            item["certificate_status"] = "bound"
+            item["certificate_message"] = "Декларация отправлена на привязку; проверка Ozon ещё не завершена"
+            if (self.settings().get("certificate", {}).get("cabinet_reused") or {}).get(job["target_id"]):
+                item["certificate_message"] += "; использована существующая декларация: её PDF не проверен и не заменён"
+        self._log(job, f"Декларация {cert_id}: отправлена привязка к {len(items)} товарам; ожидайте проверки Ozon")
+
     def bind_certificate(self, run_id: str) -> dict:
         job = self.get(run_id)
         if not job or job["target_mp"] != "ozon":
             raise TransferError("Декларация привязывается только к товарам Ozon")
-        offers = [i["offer_id"] for i in job["items"] if i["status"] == "uploaded"]
-        if not offers:
+        if job["status"] == "running":
+            raise TransferError("Дождитесь окончания выгрузки")
+        if not any(i["status"] in ("uploaded", "pending") for i in job["items"]):
             raise TransferError("Нет созданных товаров")
-        cfg = self.settings()
-        cert = cfg.get("certificate") or {}
-        if not cert.get("certificate_id") and not (cert.get("number") and cert.get("issue_date") and cert.get("expire_date")):
-            raise TransferError("Заполните номер и даты декларации в настройках переноса")
         tgt = self.client(self._cabinet(job["target_id"]))
         try:
-            cert_id = tgt.bind_certificate(cert, offers, self.cert_files())
+            pending = [i for i in job["items"] if i["status"] == "pending"]
+            if pending:
+                self._apply(job, tgt.refresh_import(pending))
+            self._bind_certificate(job, tgt)
+            if any(i["status"] == "pending" for i in job["items"]):
+                self._log(job, "Часть товаров ещё обрабатывается Ozon; повторите проверку и привязку позднее")
+        except Exception as exc:
+            for item in job["items"]:
+                if item["status"] == "uploaded" and item.get("certificate_status") != "bound":
+                    item["certificate_status"] = "error"
+                    item["certificate_message"] = str(exc)
+            self._log(job, f"Ошибка привязки декларации: {exc}")
         finally:
             tgt.close()
-        cfg["certificate"]["certificate_id"] = cert_id
-        self.save_settings(cfg)
-        self._log(job, f"Декларация {cert_id} привязана к {len(offers)} товарам (Ozon проверяет до 3 рабочих дней)")
-        self._save(job)
+            self._save(job)
         return self.public(job)
 
     # ------------------------------------------------------------------ история
@@ -366,6 +440,8 @@ class TransferService:
                "log": json.loads(row[9] or "[]"), "author": row[10] or "", "kind": "prepare"}
         target = next((c for c in self.cabinets() if c.id == job["target_id"]), None)
         job["target_mp"] = target.marketplace if target else ""
+        source = next((c for c in self.cabinets() if c.id == job["source_id"]), None)
+        job["source_mp"] = source.marketplace if source else ""
         job["progress"] = [len(job["articles"]), len(job["articles"])]
         self.jobs[run_id] = job
         return job

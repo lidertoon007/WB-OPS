@@ -25,6 +25,7 @@
     rnp:             {path: '/rnp',             title: 'РНП', sub: 'Рука на пульсе: заказы, реклама, остатки и прогноз прибыли по дням и артикулам', show: ['rnpPage']},
     products:        {path: '/products',        title: 'Товары', sub: 'Модели, таблицы замеров и факты для ответов на вопросы', show: ['productTabs', 'modelsPanel', 'productKnowledgePanel']},
     nomenclature:    {path: '/nomenclature',    title: 'Товары', sub: 'Вся номенклатура: себестоимость и подготовка для ОПиУ', show: ['productTabs', 'nomenclature'], nav: 'products'},
+    'ozon-merges': {path: '/ozon-merges', title: 'Склейки Ozon', sub: 'Объединение вариантов по модели Ozon', show: ['productTabs', 'ozonMergesPage'], nav: 'products'},
     'wb-merges':     {path: '/wb-merges', title: 'Склейки WB', sub: 'Объединение карточек одного предмета в одном кабинете Wildberries', show: ['productTabs', 'wbMergesPage'], nav: 'products'},
     cabinets:        {path: '/cabinets',        title: 'Кабинеты маркетплейсов', sub: 'Подключение Wildberries, Ozon и Яндекс.Маркета', show: ['cabinets']},
     knowledge:       {path: '/knowledge',       title: 'База знаний', sub: 'Знания о товарах и магазине для ответов', show: ['knowledge', 'knowledgeHubPanel']},
@@ -190,7 +191,7 @@
   // Вкладки раздела «Товары» (общие для двух страниц)
   if (!document.getElementById('productTabs')) {
     const t = document.createElement('section'); t.id = 'productTabs'; t.className = 'pt-tabs';
-    t.innerHTML = '<a href="/products" data-nav="products">Модели и ответы на вопросы</a><a href="/nomenclature" data-nav="nomenclature">Номенклатура и себестоимость</a><a href="/wb-merges" data-nav="wb-merges">Склейки WB</a>';
+    t.innerHTML = '<a href="/products" data-nav="products">Модели и ответы на вопросы</a><a href="/nomenclature" data-nav="nomenclature">Номенклатура и себестоимость</a><a href="/wb-merges" data-nav="wb-merges">Склейки WB</a><a href="/ozon-merges" data-nav="ozon-merges">Склейки Ozon</a>';
     main.append(t);
   }
   const nomenclaturePage = () => {
@@ -275,6 +276,7 @@
     if (window.WBOPSMerges) window.WBOPSMerges.render(s);
     else s.innerHTML = '<p class="muted">Не загрузился модуль склеек WB.</p>';
   };
+  rendered['ozon-merges'] = () => window.WBOPSOzonMerges.render(section('ozonMergesPage', ''));
   const done = new Set();
   let applying = false;
   function apply() {

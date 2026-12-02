@@ -1,7 +1,9 @@
 """Ozon: чтение товаров (источник) и создание товаров (приёмник). Логика приёмника — из wb2ozon.py."""
 from __future__ import annotations
 
+import base64
 import json
+from datetime import date
 import re
 import time
 from pathlib import Path
@@ -301,12 +303,23 @@ class Ozon:
                                  for e in x.get("errors") or [])
                 ok = x.get("status") == "imported"
                 results.append({"offer_id": x["offer_id"], "status": "ok" if ok else ("pending" if x.get("status") == "pending" else "error"),
-                                "message": ("создан" if ok else x.get("status", "")) + (f" · {errs}" if errs else ""), "target_id": x.get("product_id")})
+                                "message": ("создан" if ok else x.get("status", "")) + (f" · {errs}" if errs else ""), "target_id": x.get("product_id"), "task_id": task})
         ok_ids = {r["offer_id"] for r in results if r["status"] == "ok"}
         problems = self.set_min_prices([p for p in payloads if p["offer_id"] in ok_ids])
         for r in results:
             if r["offer_id"] in problems:
                 r["message"] += f" · мин. цена: {problems[r['offer_id']]}"
+        return results
+
+    def refresh_import(self, items: list) -> list:
+        results = []
+        for task in dict.fromkeys(it.get("task_id") for it in items if it.get("task_id")):
+            info = self.post("/v1/product/import/info", {"task_id": task}).get("result", {}).get("items") or []
+            for item in info:
+                status = item.get("status")
+                results.append({"offer_id": item["offer_id"], "status": "ok" if status == "imported" else "pending" if status in ("pending", "") else "error",
+                                "message": "создан" if status == "imported" else str(item.get("errors") or status), "task_id": task,
+                                "target_id": item.get("product_id")})
         return results
 
     def set_min_prices(self, payloads: list) -> dict:
@@ -326,40 +339,133 @@ class Ozon:
         return problems
 
     # ------------------------------------------------------------------ декларация
+    def find_certificate(self, cfg: dict) -> str:
+        """Read-only discovery after Ozon reports a duplicate, in this cabinet only.
+
+        Never equate scans: list exposes document metadata, not file hashes.
+        Preserve punctuation and alphabet in numbers; only whitespace/case may
+        differ. A partial list or an unexpected schema must not select an ID.
+        """
+        number = lambda value: " ".join(str(value or "").split()).casefold()
+        matches = set()
+        seen = set()
+        page = 1
+        expected_pages = None
+        while True:
+            response = self.post("/v1/product/certificate/list", {"page": page, "page_size": 100})
+            result = response.get("result")
+            if not isinstance(result, dict) or not isinstance(result.get("certificates"), list):
+                raise TransferError("Ozon: неизвестный формат списка деклараций; автоматический выбор остановлен")
+            page_count = result.get("page_count")
+            if type(page_count) is not int or page_count < 0 or page_count > 10000:
+                raise TransferError("Ozon: неизвестная пагинация деклараций; автоматический выбор остановлен")
+            if expected_pages is not None and page_count != expected_pages:
+                raise TransferError("Список деклараций Ozon изменился во время поиска; повторите операцию")
+            expected_pages = page_count
+            rows = result["certificates"]
+            if (not rows and page < page_count) or (rows and page_count < page):
+                raise TransferError("Ozon вернул неполный список деклараций; автоматический выбор остановлен")
+            for row in rows:
+                if not isinstance(row, dict):
+                    raise TransferError("Ozon: неизвестная запись декларации; автоматический выбор остановлен")
+                if number(row.get("certificate_number")) != number(cfg.get("number")):
+                    continue
+                cert_id = row.get("certificate_id")
+                if type(cert_id) is not int or cert_id <= 0 or cert_id in seen:
+                    raise TransferError("Ozon: некорректный или повторный ID декларации; выбор остановлен")
+                seen.add(cert_id)
+                if row.get("type_code") != "declaration":
+                    continue
+                if str(row.get("accordance_type_code") or "").upper() != (cfg.get("accordance_type") or "EAEU").upper():
+                    continue
+                # Both dates are required to safely distinguish reissued documents.
+                try:
+                    issued = date.fromisoformat(row["issue_date"][:10]).isoformat()
+                    expires = date.fromisoformat(row["expire_date"][:10]).isoformat()
+                except (KeyError, TypeError, ValueError):
+                    raise TransferError("Ozon не вернул даты существующей декларации; проверьте её вручную")
+                if issued != cfg.get("issue_date") or expires != cfg.get("expire_date"):
+                    continue
+                if row.get("status_code") not in ("approved", "awaiting_verification"):
+                    continue
+                matches.add(str(cert_id))
+            if page >= page_count:
+                break
+            page += 1
+        if len(matches) != 1:
+            raise TransferError("Ozon сообщил о дубликате декларации, но " +
+                                ("найдено несколько совпадений" if matches else "однозначное совпадение не найдено") +
+                                "; проверьте номер, даты и декларации в этом кабинете вручную")
+        return matches.pop()
+
+    def ensure_certificate(self, cfg: dict, files: list) -> str:
+        """Ozon Seller API v2: проверить обязательные поля и загрузить один документ."""
+        if not files:
+            raise TransferError("Загрузите скан декларации")
+        if len(files) > 30 or sum(Path(f).stat().st_size for f in files) > 10 * 1024 * 1024:
+            raise TransferError("Ozon принимает до 30 файлов декларации общим размером до 10 МБ")
+        try:
+            expiry = date.fromisoformat(cfg["expire_date"])
+            issue = date.fromisoformat(cfg["issue_date"])
+        except (ValueError, KeyError) as exc:
+            raise TransferError("Укажите корректные даты декларации") from exc
+        if expiry < issue:
+            raise TransferError("Дата окончания декларации раньше даты выдачи")
+        params = {"certificate_type": "DECLARATION", "certificate_country": cfg.get("certificate_country") or "RU",
+                  "accordance_type": cfg.get("accordance_type") or "EAEU", "name": cfg.get("name") or "Декларация соответствия",
+                  "number": cfg.get("number") or "", "issue_date": issue.isoformat() + "T00:00:00Z",
+                  "expired_date": {"date": {"day": expiry.day, "month": expiry.month, "year": expiry.year}},
+                  "files": [{"name": Path(f).name, "file_content": base64.b64encode(Path(f).read_bytes()).decode("ascii")} for f in files]}
+        if cfg.get("link_to_registry"):
+            params["link_to_registry"] = cfg["link_to_registry"]
+        options = self.post("/v2/product/certification/options", {})
+        required = self.post("/v2/product/certification/params", {"params": params})
+        if not isinstance(options.get("option"), list) or not isinstance(required.get("params"), list):
+            raise TransferError("Ozon вернул неизвестный формат обязательных параметров декларации")
+        # Metadata describes nested fields and alternative branches (date/infinite),
+        # not a flat list of required request keys. Let create validate the selected
+        # branches, required values and current server-side rules.
+        self.certificate_reused = False
+        try:
+            result = self.post("/v2/product/certificate/create", {"params": params})
+        except TransferError as exc:
+            # Only this specific precondition permits discovery of an existing
+            # document. Authorization/network/validation errors must stay errors.
+            if "Сертификат с такими данными уже создан" not in str(exc):
+                raise
+            cert_id = self.find_certificate(cfg)
+            self.certificate_reused = True
+            return cert_id
+        errors = [f"{p.get('name')}: {p.get('error') or p.get('state')}" for p in result.get("params") or []
+                  if p.get("error") or p.get("state") not in (None, "VALID")]
+        if result.get("status") != "COMPLETED" or not result.get("certificate_id") or errors:
+            raise TransferError("Ozon не создал декларацию: " + ("; ".join(errors) or str(result.get("status") or "нет ID")))
+        return str(result["certificate_id"])
+
     def bind_certificate(self, cfg: dict, offer_ids: list, files: list) -> str:
-        """Создать декларацию (если ещё не создана) и привязать к товарам. Возвращает certificate_id."""
-        import httpx
+        """Отправить привязку уже созданного сертификата к SKU Ozon."""
         cert_id = cfg.get("certificate_id")
         if not cert_id:
-            if not files:
-                raise TransferError("Загрузите скан декларации в настройках переноса")
-            types = _list(self.http.get(API + "/v1/product/certificate/types"))
-            acc = []
-            for path in ("/v2/product/certificate/accordance-types/list", "/v1/product/certificate/accordance-types"):
-                try:
-                    acc = _list(self.http.get(API + path))
-                    if acc:
-                        break
-                except TransferError:
-                    continue
-            t = _pick(types, ["декларац", "declaration"]) or {}
-            a = _pick(acc, ["017", "ТР ТС", "ТР ЕАЭС"]) or {}
-            data = {"name": cfg.get("name") or "Декларация соответствия", "number": cfg["number"],
-                    "type_code": t.get("code") or t.get("value") or "", "accordance_type_code": a.get("code") or a.get("value") or "",
-                    "issue_date": cfg["issue_date"] + "T00:00:00Z", "expire_date": cfg["expire_date"] + "T00:00:00Z"}
-            r = httpx.post(API + "/v1/product/certificate/create", headers={k: v for k, v in self.http.headers.items()}, data=data,
-                           files=[("files", (Path(f).name, open(f, "rb"))) for f in files], timeout=120)
-            if r.status_code >= 400:
-                raise TransferError(f"Ozon не принял декларацию: {r.text[:300]}")
-            j = r.json()
-            res = j.get("result")
-            cert_id = j.get("id") or (res.get("id") if isinstance(res, dict) else res)
-        ids = []
+            raise TransferError("Нет ID созданной декларации Ozon")
+        products = {}
         for i in range(0, len(offer_ids), 1000):
             res = self.post("/v3/product/info/list", {"offer_id": offer_ids[i:i + 1000]})
-            ids += [it["id"] for it in res.get("items") or []]
-        if ids:
-            self.post("/v1/product/certificate/bind", {"certificate_id": int(cert_id), "product_id": ids})
+            products.update({it["offer_id"]: it for it in res.get("items") or []})
+        skus = []
+        missing = []
+        for offer in offer_ids:
+            product = products.get(offer) or {}
+            sku = product.get("sku")
+            if not sku:
+                missing.append(offer)
+            else:
+                skus.append(str(sku))
+        if missing:
+            raise TransferError("Ozon ещё не вернул SKU для товаров: " + ", ".join(missing))
+        for i in range(0, len(skus), 1000):
+            result = self.post("/v1/product/certificate/bind", {"certificate_id": int(cert_id), "skus": skus[i:i + 1000]})
+            if result.get("result") is not True:
+                raise TransferError(f"Ozon не подтвердил привязку декларации: {result}")
         return str(cert_id)
 
 

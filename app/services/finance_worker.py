@@ -228,8 +228,14 @@ def run(project: Path, arguments: list[str], limits: Limits) -> int:
         cmd = [sys.executable, str(Path(__file__).resolve()), "--execute", str(memory),
                str(limits.cpu_seconds), *arguments]
         options = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {"start_new_session": True}
+        # Marketplace SQLite spools can exceed the container's small /tmp tmpfs.
+        # Keep job scratch files on the checked disk and clean them with staging,
+        # outside the project tree so they can never be published as cache data.
+        scratch = Path(folder).resolve() / "scratch"
+        scratch.mkdir(mode=0o700)
+        env = dict(os.environ, TMPDIR=str(scratch), TMP=str(scratch), TEMP=str(scratch))
         process = subprocess.Popen(cmd, cwd=stage, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                   text=True, encoding="utf-8", errors="replace", **options)
+                                   text=True, encoding="utf-8", errors="replace", env=env, **options)
         resource_error = threading.Event()
 
         def relay():

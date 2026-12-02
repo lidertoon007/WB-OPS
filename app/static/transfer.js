@@ -24,13 +24,14 @@ window.WBOPSTransfer = (() => {
     root.className = 'panel rv-page tr-page';
     root.innerHTML = `<div class="db-head"><h2>Перенос карточек</h2><span class="muted db-fresh">Впишите артикул — карточка со всеми данными переедет в другой кабинет</span></div>
       <section class="tr-box" data-form></section>
+      <section class="tr-box" data-photos></section>
       <section class="tr-box tr-settings" data-settings hidden></section>
       <section data-run></section>
       <section class="tr-history" data-history></section>`;
     try {
       [st.cabinets, st.settings, st.history] = await Promise.all([api('/api/transfer/cabinets'), api('/api/transfer/settings'), api('/api/transfer/runs')]);
     } catch (e) { root.querySelector('[data-form]').innerHTML = `<p class="rv-error">${esc(e.message)}</p>`; return; }
-    drawForm(); drawSettings(); drawHistory();
+    drawForm(); drawPhotoForm(); drawSettings(); drawHistory();
     const live = st.history.find(h => h.status === 'running');
     if (live) openRun(live.id);
   }
@@ -38,6 +39,73 @@ window.WBOPSTransfer = (() => {
   function cabOption(c, cur, other) {
     const label = `${MP[c.marketplace]?.t || c.marketplace} · ${c.name}${c.ready ? '' : ` — ${c.reason}`}`;
     return `<option value="${esc(c.id)}" ${c.id === cur ? 'selected' : ''} ${c.ready && c.id !== other ? '' : 'disabled'}>${esc(label)}</option>`;
+  }
+  function drawPhotoForm() {
+    const box = root.querySelector('[data-photos]');
+    box.innerHTML = `<details class="tr-photo"><summary>Заменить фото WB → Ozon</summary>
+      <div class="tr-photo-body"><p class="tr-photo-intro">Замените обычные фотографии в существующих карточках Ozon снимками из WB. Первое фото WB станет главным, порядок сохранится. Цены, характеристики, размеры, декларации и видео не меняются. Товары не создаются.</p>
+      <div class="tr-photo-grid">
+        <div class="tr-photo-side"><h3><span class="st-badge wb">WB</span> Откуда взять фото</h3>
+          <label>Кабинет WB<select data-photo-source><option value="">— выберите готовый кабинет WB —</option>${st.cabinets.filter(c => c.marketplace === 'wildberries').map(c => cabOption(c, '', '')).join('')}</select></label>
+          <label>Артикул WB или nmID<input data-photo-article placeholder="Артикул продавца или номер WB"></label></div>
+        <div class="tr-photo-side"><h3><span class="st-badge ozon">Ozon</span> Где заменить фото</h3>
+          <label>Кабинет Ozon<select data-photo-target><option value="">— выберите готовый кабинет Ozon —</option>${st.cabinets.filter(c => c.marketplace === 'ozon').map(c => cabOption(c, '', '')).join('')}</select></label>
+          <label><span>Точные offer_id получателей <span class="muted">— по одному в строке</span></span><textarea data-photo-offers rows="3" placeholder="offer_id первого товара&#10;offer_id второго товара"></textarea></label></div>
+      </div>
+      <div class="tr-photo-actions"><button type="button" class="btn secondary" data-photo-preview>Предпросмотр замены фото</button><span class="muted">Предпросмотр ничего не меняет в Ozon.</span></div>
+      <div class="tr-photo-result" data-photo-result role="status"></div></div></details>`;
+    let preview = null, epoch = 0, previewPending = false, applyPending = false;
+    const output = box.querySelector('[data-photo-result]');
+    const inputs = [...box.querySelectorAll('input,textarea,select')];
+    const previewButton = box.querySelector('[data-photo-preview]');
+    const validForm = () => {
+      const source = box.querySelector('[data-photo-source]').value;
+      const target = box.querySelector('[data-photo-target]').value;
+      return st.cabinets.some(c => c.id === source && c.ready && c.marketplace === 'wildberries') &&
+        st.cabinets.some(c => c.id === target && c.ready && c.marketplace === 'ozon') &&
+        !!box.querySelector('[data-photo-article]').value.trim() &&
+        box.querySelector('[data-photo-offers]').value.split(/\r?\n/).some(s => s.trim());
+    };
+    const syncControls = () => {
+      inputs.forEach(el => { el.disabled = applyPending; });
+      previewButton.disabled = previewPending || applyPending || !validForm();
+    };
+    const gallery = photos => photos == null ? '<p class="muted">Текущие фото недоступны</p>' : `<div class="tr-photo-gallery">${photos.map((url, i) => /^https:\/\//i.test(url) ? `<figure><img src="${esc(url)}" alt="Фото ${i + 1}" loading="lazy" referrerpolicy="no-referrer"><figcaption>${i === 0 ? '1 · главное' : i + 1}</figcaption></figure>` : '').join('')}</div>`;
+    const draw = () => {
+      const p = preview;
+      const viewEpoch = epoch;
+      output.innerHTML = `<div class="tr-photo-card"><h3>Фото из WB</h3><p class="tr-photo-meta"><b>${esc(p.snapshot.title)}</b> · WB ${esc(p.snapshot.nm_id)} · ${esc(p.snapshot.vendor_code)}</p>${gallery(p.snapshot.photos)}</div>
+        <div class="tr-photo-download"><a class="btn secondary" href="/api/transfer/photos/${encodeURIComponent(p.id)}/jpg.zip" download>Скачать ZIP JPG для ручной загрузки</a><p>Архив содержит JPG в порядке WB (01.jpg — главное фото) и список получателей. После скачивания загрузите JPG вручную в существующие карточки Ozon. Само скачивание ничего в Ozon не меняет.</p></div>
+        ${(p.snapshot.api_blockers || []).map(reason => `<p class="db-note">${esc(reason)}</p>`).join('')}
+        <h3 class="tr-photo-target-heading">Товары Ozon</h3>${p.snapshot.targets.map(t => `<div class="tr-photo-card"><h4>${esc(t.offer_id)}</h4><p class="tr-photo-meta">${esc(t.title)} · product_id ${esc(t.product_id)}</p>${gallery(t.photos)}</div>`).join('')}
+        ${p.state === 'preview' ? (p.snapshot.api_supported === false ? '<p class="db-note">Автоматическая замена недоступна. Используйте ZIP JPG для ручной загрузки.</p>' : '<div class="tr-photo-commit"><label><input type="checkbox" data-photo-confirm> <span>Подтверждаю замену ВСЕХ обычных фото у перечисленных товаров изображениями WB выше.</span></label><button type="button" class="btn" data-photo-apply disabled>Заменить фото у этих товаров</button></div>') : `<div class="tr-photo-processing"><h3>Результат по каждому товару</h3>${p.results.map(r => `<p><b>${esc(r.offer_id)}</b>: ${esc(r.state)} — ${esc(r.message)}</p>`).join('')}<button type="button" class="btn secondary" data-photo-status>Проверить обработку в Ozon</button><p>${esc(p.status_message || '')}</p><pre>${esc(p.processing_info ? JSON.stringify(p.processing_info, null, 2) : '')}</pre></div>`}`;
+      const apply = output.querySelector('[data-photo-apply]');
+      if (apply) {
+        const checkbox = output.querySelector('[data-photo-confirm]');
+        checkbox.onchange = e => { apply.disabled = applyPending || previewPending || !validForm() || preview !== p || epoch !== viewEpoch || !e.target.checked; };
+        apply.onclick = async () => {
+          if (applyPending || previewPending || apply.disabled || !checkbox.checked || !validForm() || preview !== p || epoch !== viewEpoch) return;
+          applyPending = true; apply.disabled = true; checkbox.disabled = true; syncControls();
+          try { const result = await api(`/api/transfer/photos/${p.id}/apply`, {method: 'POST', body: {confirmed: true}}); if (epoch !== viewEpoch) return; preview = result; draw(); }
+          catch (e) { if (epoch !== viewEpoch) return; output.textContent = e.message + ' При потере связи не повторяйте отправку. Откройте проверку статуса.'; const b = document.createElement('button'); b.textContent = 'Проверить статус'; b.onclick = async () => { try { const result = await api(`/api/transfer/photos/${p.id}`); if (epoch !== viewEpoch) return; preview = result; draw(); } catch (err) { if (epoch === viewEpoch) output.textContent = err.message; } }; output.appendChild(b); }
+          finally { applyPending = false; syncControls(); }
+        };
+      }
+      const status = output.querySelector('[data-photo-status]');
+      if (status) status.onclick = async () => { if (status.disabled || epoch !== viewEpoch) return; status.disabled = true; try { const result = await api(`/api/transfer/photos/${p.id}`); if (epoch !== viewEpoch) return; preview = result; draw(); } catch (e) { if (epoch === viewEpoch) { status.disabled = false; alert(e.message); } } };
+    };
+    inputs.forEach(el => el.oninput = el.onchange = () => { epoch++; preview = null; output.textContent = ''; syncControls(); });
+    box.querySelector('[data-photo-preview]').onclick = async e => {
+      if (previewPending || applyPending) return;
+      if (!validForm()) { output.textContent = 'Выберите готовые кабинеты WB/Ozon и заполните артикул WB и offer_id Ozon'; return; }
+      previewPending = true; preview = null;
+      const requestEpoch = ++epoch;
+      const button = e.currentTarget; button.disabled = true; output.textContent = 'Проверяю WB и существующие товары Ozon…';
+      try { const result = await api('/api/transfer/photos/preview', {method: 'POST', body: {source: box.querySelector('[data-photo-source]').value, target: box.querySelector('[data-photo-target]').value, article: box.querySelector('[data-photo-article]').value.trim(), offer_ids: box.querySelector('[data-photo-offers]').value.split(/\r?\n/).map(s => s.trim()).filter(Boolean)}}); if (epoch !== requestEpoch) return; preview = result; draw(); }
+      catch (err) { if (epoch === requestEpoch) output.textContent = err.message; }
+      finally { previewPending = false; syncControls(); }
+    };
+    syncControls();
   }
   function drawForm() {
     const box = root.querySelector('[data-form]');
@@ -121,7 +189,7 @@ window.WBOPSTransfer = (() => {
         ${forceable.length > uploadable.length ? `<button class="btn secondary" type="button" data-force title="Отправить и товары, где чего-то не хватает: площадка сама покажет ошибки">Выгрузить принудительно (${forceable.length})</button>` : ''}
         <button class="btn secondary" type="button" data-rerun title="Собрать заново с учётом выбранных категорий и дописанных значений">↻ Пересобрать</button>
         ${targetMp === 'wildberries' && count('pending') ? '<button class="btn secondary" type="button" data-finalize>Догрузить фото и цены</button>' : ''}
-        ${targetMp === 'ozon' && count('uploaded') ? '<button class="btn secondary" type="button" data-cert>Привязать декларацию</button>' : ''}
+        ${targetMp === 'ozon' && (count('uploaded') || count('pending')) ? '<button class="btn secondary" type="button" data-cert>Проверить товары и привязку декларации</button>' : ''}
         <span class="muted" data-run-state role="status"></span></div>` : ''}
       ${groups.map(groupHtml).join('')}
       <details class="tr-log"><summary>Журнал (${(r.log || []).length})</summary><pre>${esc((r.log || []).join('\n'))}</pre></details></div>`;
@@ -153,7 +221,7 @@ window.WBOPSTransfer = (() => {
           <td><b>${esc(x.offer_id || '—')}</b></td><td>${esc((x.sizes || []).join(', ') || '—')}</td>
           <td class="r">${num(x.price)}</td><td class="r">${num(x.old_price)}</td>
           <td><span class="tr-chip ${(STATUS[x.status] || ['', 'mute'])[1]}">${(STATUS[x.status] || [x.status])[0]}</span></td>
-          <td class="tr-msg">${esc([x.message, ...(x.notes || []), ...(x.status === 'missing' ? [`нет: ${(x.missing || []).join(', ')}`] : [])].filter(Boolean).join(' · '))}</td></tr>`).join('')}
+          <td class="tr-msg">${esc([x.message, x.certificate_message, ...(x.notes || []), ...(x.status === 'missing' ? [`нет: ${(x.missing || []).join(', ')}`] : [])].filter(Boolean).join(' · '))}</td></tr>`).join('')}
         </tbody></table></div>` : ''}
       ${filled.length ? `<details class="tr-filled"><summary>Перенесённые характеристики (${filled.length})</summary><dl>${filled.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc([].concat(v).join(', ').slice(0, 300))}</dd>`).join('')}</dl></details>` : ''}
     </article>`;
@@ -250,9 +318,12 @@ window.WBOPSTransfer = (() => {
       </form>
       ${savedHtml(t)}
       ${st.setTab === 'ozon' ? `<h4>Декларация соответствия для Ozon</h4>
-        <form data-cert-form class="tr-set-grid">
+        <p class="muted">Загрузите декларацию один раз и сохраните номер и даты. Перед выгрузкой сервис создаст декларацию в Ozon или найдёт существующую по реквизитам и отправит привязку к товарам. PDF существующей декларации не проверяется и не заменяется загруженным сканом. При ошибке повторите привязку; проверка Ozon выполняется отдельно. Файлы — суммарно до 10 МБ.</p><form data-cert-form class="tr-set-grid">
           <label>Название<input name="name" value="${esc(cert.name || 'Декларация соответствия')}"></label>
           <label>Номер<input name="number" value="${esc(cert.number || '')}"></label>
+          <label>Страна выдачи<input name="certificate_country" maxlength="2" value="${esc(cert.certificate_country || 'RU')}"></label>
+          <label>Стандарт<select name="accordance_type"><option value="EAEU" ${cert.accordance_type !== 'NATIONAL' ? 'selected' : ''}>ЕАЭС</option><option value="NATIONAL" ${cert.accordance_type === 'NATIONAL' ? 'selected' : ''}>Национальный</option></select></label>
+          <label>Ссылка на реестр<input name="link_to_registry" value="${esc(cert.link_to_registry || '')}"></label>
           <label>Дата выдачи<input name="issue_date" type="date" value="${esc(cert.issue_date || '')}"></label>
           <label>Действует до<input name="expire_date" type="date" value="${esc(cert.expire_date || '')}"></label>
           <div class="wide"><span class="muted">Скан: ${(s.certificate_files || []).map(f => `<span class="rnp-chip">${esc(f)} <button type="button" class="rnp-del" data-del-file="${esc(f)}" aria-label="Удалить ${esc(f)}">×</button></span>`).join(' ') || 'не загружен'}</span>
@@ -286,7 +357,7 @@ window.WBOPSTransfer = (() => {
     if (cf) {
       cf.onsubmit = async e => {
         e.preventDefault();
-        const body = {certificate: {name: cf.elements.name.value.trim(), number: cf.elements.number.value.trim(), issue_date: cf.elements.issue_date.value, expire_date: cf.elements.expire_date.value}};
+        const body = {certificate: {certificate_country: cf.elements.certificate_country.value.trim().toUpperCase(), accordance_type: cf.elements.accordance_type.value, link_to_registry: cf.elements.link_to_registry.value.trim(), name: cf.elements.name.value.trim(), number: cf.elements.number.value.trim(), issue_date: cf.elements.issue_date.value, expire_date: cf.elements.expire_date.value}};
         try { st.settings = await api('/api/transfer/settings', {method: 'PUT', body}); cf.querySelector('[data-cert-state]').textContent = 'Сохранено'; }
         catch (err) { cf.querySelector('[data-cert-state]').textContent = err.message; }
       };
@@ -312,6 +383,19 @@ window.WBOPSTransfer = (() => {
   const style = document.createElement('style');
   style.textContent = `
 .tr-box{background:#fff;border:1px solid #eceef2;border-radius:14px;padding:16px 18px;margin:14px 0}
+.tr-photo summary{cursor:pointer;font-size:16px;font-weight:700;color:#1f2328;list-style-position:inside}
+.tr-photo-body{padding-top:14px}.tr-photo-intro{font-size:13px;line-height:1.5;color:#596273;margin:0 0 16px;max-width:920px}
+.tr-photo-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}
+.tr-photo-side{min-width:0;border:1px solid #eceef2;border-radius:12px;background:#fafbfc;padding:14px;display:grid;gap:12px;align-content:start}
+.tr-photo-side h3{display:flex;align-items:center;gap:8px;margin:0 0 2px;font-size:14px}.tr-photo-side label{display:grid;gap:5px;min-width:0;font-size:13px;font-weight:600;color:#374151}
+.tr-photo-side label .muted{font-weight:400}.tr-photo-side select,.tr-photo-side input,.tr-photo-side textarea{display:block;box-sizing:border-box;width:100%;min-width:0;border:1px solid #e3e5ea;border-radius:10px;background:#fff;color:#1f2328;font:inherit;font-size:14px;font-weight:500;padding:0 12px;height:42px}
+.tr-photo-side textarea{height:auto;min-height:86px;padding:10px 12px;resize:vertical;line-height:1.4}.tr-photo-side :is(select,input,textarea):focus-visible{outline:2px solid #8b5cf6;outline-offset:1px}
+.tr-photo-actions{display:flex;flex-wrap:wrap;gap:8px 12px;align-items:center;margin-top:14px}.tr-photo-actions .muted{font-size:12px}
+.tr-photo-result:not(:empty){border-top:1px solid #eceef2;margin-top:18px;padding-top:18px;font-size:13px;line-height:1.5}.tr-photo-result h3{font-size:15px;margin:0 0 8px}.tr-photo-result h4{font-size:14px;margin:0 0 4px}.tr-photo-meta{color:#596273;margin:0 0 10px;overflow-wrap:anywhere}
+.tr-photo-card{border:1px solid #eceef2;border-radius:12px;padding:14px;margin:0 0 12px;min-width:0}.tr-photo-target-heading{margin:18px 0 10px!important}
+.tr-photo-gallery{display:flex;gap:8px;overflow-x:auto;padding:2px 0 4px}.tr-photo-gallery figure{flex:0 0 100px;margin:0;border:1px solid #eceef2;border-radius:9px;overflow:hidden;background:#fff;text-align:center}.tr-photo-gallery img{display:block;width:100px;height:120px;object-fit:contain}.tr-photo-gallery figcaption{padding:4px;color:#596273;font-size:11px}
+.tr-photo-download{background:#f8f9fb;border-radius:10px;padding:12px 14px;margin:12px 0}.tr-photo-download .btn{display:inline-flex;max-width:100%;white-space:normal;text-align:center;align-items:center}.tr-photo-download p{color:#596273;margin:8px 0 0}
+.tr-photo-commit,.tr-photo-processing{border:1px solid #e6defc;border-radius:12px;background:#faf8ff;padding:14px;margin-top:16px}.tr-photo-commit label{display:flex;align-items:flex-start;gap:8px;margin-bottom:12px;font-weight:600}.tr-photo-commit input{flex:none;margin-top:3px}.tr-photo-processing p{overflow-wrap:anywhere}.tr-photo-processing pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:260px;overflow:auto;margin-bottom:0}
 .tr-route{display:grid;grid-template-columns:minmax(0,1fr) auto minmax(0,1fr);gap:10px;align-items:end}
 .tr-route label,.tr-arts,.tr-set-grid label{display:grid;gap:5px;font-size:13px;font-weight:600;color:#374151}
 .tr-route select,.tr-set-grid input,.tr-set-grid select,.tr-arts textarea,.tr-set-grid textarea{border:1px solid #e3e5ea;border-radius:10px;padding:0 12px;height:42px;font:inherit;font-size:14px;font-weight:500;background:#fff;color:#1f2328;min-width:0;width:100%;box-sizing:border-box}
@@ -354,7 +438,8 @@ window.WBOPSTransfer = (() => {
 .tr-log{margin-top:12px;font-size:12px}.tr-log summary{cursor:pointer;color:#6b7280}.tr-log pre{white-space:pre-wrap;background:#f8f9fb;border-radius:8px;padding:10px;max-height:260px;overflow:auto}
 .tr-history{margin-top:18px}
 .wb-member [data-nav=transfer]{display:none!important}
-@media(max-width:800px){.tr-route{grid-template-columns:1fr}.tr-swap{justify-self:center;transform:rotate(90deg)}.tr-set-grid{grid-template-columns:1fr}.tr-filled dl{grid-template-columns:1fr}}`;
+@media(max-width:800px){.tr-route,.tr-photo-grid{grid-template-columns:1fr}.tr-swap{justify-self:center;transform:rotate(90deg)}.tr-set-grid{grid-template-columns:1fr}.tr-filled dl{grid-template-columns:1fr}}
+@media(max-width:480px){.tr-photo-side{padding:12px}.tr-photo-actions .btn,.tr-photo-commit .btn{width:100%}.tr-photo-download .btn{box-sizing:border-box;justify-content:center;width:100%}}`;
   document.head.appendChild(style);
 
   return {render};

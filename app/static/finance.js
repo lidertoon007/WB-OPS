@@ -202,7 +202,7 @@ window.WBOPSFinance = (() => {
     try {
       const body = {mode};
       if (only) body.marketplace = only;
-      if (cabinet) body.cabinet = cabinet;
+      if (cabinet && !only) body.cabinet = cabinet; // Explicit MP buttons update the whole marketplace.
       const st = await api('/api/finance/update', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
       root.dataset.waiting = '1'; showRun(st); poll();
     }

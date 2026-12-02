@@ -10,6 +10,10 @@ from app.services.cabinets import Cabinet
 from app.services.transfer import common
 from app.services.transfer.common import TransferError, find_values, norm
 from app.services.transfer.service import TransferService
+from app.services.transfer.mp_ozon import Ozon
+
+ORIGINAL_ENSURE = Ozon.ensure_certificate
+ORIGINAL_BIND = Ozon.bind_certificate
 from app.storage import DraftStore
 
 WB_CARD = {
@@ -143,6 +147,12 @@ class TransferTests(unittest.TestCase):
         self.cabs = [cab("wb1", "wildberries"), cab("wb2", "wildberries"), cab("oz", "ozon", client_id="123"), cab("ym", "yandex", client_id="555"),
                      cab("oz-nokey", "ozon", token="")]
         self.t = TransferService(self.store, lambda: self.cabs, Path(self.temp.name) / "transfer")
+        folder = self.t.data_dir / "certificate"
+        folder.mkdir(parents=True)
+        (folder / "declaration.pdf").write_bytes(b"%PDF-1.4 test")
+        self.ensure = mock.patch("app.services.transfer.service.Ozon.ensure_certificate", return_value="42").start()
+        self.bind = mock.patch("app.services.transfer.service.Ozon.bind_certificate", return_value="42").start()
+        self.addCleanup(mock.patch.stopall)
 
     def wait(self, run_id):
         import time as _t
@@ -167,7 +177,7 @@ class TransferTests(unittest.TestCase):
         items = {i["offer_id"] or i["status"]: i for i in job["items"]}
         self.assertEqual(items["error"]["message"], "артикул не найден в кабинете-источнике")
         self.assertEqual(sum(1 for i in job["items"] if i["status"] == "skipped"), 1)            # «32 акц»
-        it = items["3140-D1_32"]
+        it = items["3140-D1-32"]
         self.assertEqual(it["status"], "ready", it["missing"])
         p = it["payload"]
         self.assertEqual((p["price"], p["old_price"], p["type_id"], p["depth"], p["weight"]), ("6750", "15000", 93080, 400, 530))
@@ -178,17 +188,263 @@ class TransferTests(unittest.TestCase):
         self.assertEqual(attrs[85][0]["value"], "Deemivis")
         self.t.upload(job["id"], None)
         job = self.wait(job["id"])
-        self.assertEqual(sorted(i["offer_id"] for i in job["items"] if i["status"] == "uploaded"), ["3140-D1_32", "3140-D1_34"])
+        self.assertEqual(sorted(i["offer_id"] for i in job["items"] if i["status"] == "uploaded"), ["3140-D1-32", "3140-D1-34"])
         self.assertEqual(len(self.fake.imported), 2)
         self.assertTrue(any(c[1] == "/v1/product/import/prices" for c in self.fake.calls))
         self.assertEqual(self.t.history()[0]["counts"]["uploaded"], 2)
+
+    def test_certificate_is_automatic_and_reused_per_cabinet(self):
+        job = self.wait(self.t.start("wb1", "oz", ["3140-D1"], auto=True)["id"])
+        self.ensure.assert_called_once()
+        self.assertEqual(self.bind.call_args.args[1], ["3140-D1-32", "3140-D1-34"])
+        self.assertTrue(all(i.get("certificate_status") == "bound" for i in job["items"] if i["status"] == "uploaded"))
+        self.t.bind_certificate(job["id"])
+        self.assertEqual(self.bind.call_count, 1)
+        self.wait(self.t.start("wb1", "oz", ["3140-D1"], auto=True)["id"])
+        self.assertEqual(self.ensure.call_count, 1)
+        self.cabs.append(cab("oz2", "ozon", client_id="456"))
+        self.wait(self.t.start("wb1", "oz2", ["3140-D1"], auto=True)["id"])
+        self.assertEqual(self.ensure.call_count, 2)
+
+    def test_certificate_creation_error_blocks_product_import(self):
+        self.ensure.side_effect = TransferError("Ozon не создал декларацию: NUMBER: bad number")
+        job = self.wait(self.t.start("wb1", "oz", ["3140-D1"], auto=True)["id"])
+        self.assertEqual(job["status"], "error")
+        self.assertEqual(self.fake.imported, [])
+        self.bind.assert_not_called()
+        self.assertIn("bad number", str(job))
+
+    def test_missing_certificate_blocks_even_forced_upload(self):
+        Path(self.t.cert_files()[0]).unlink()
+        job = self.wait(self.t.start("wb1", "oz", ["3140-D1"])["id"])
+        self.t.upload(job["id"], None, force=True)
+        job = self.wait(job["id"])
+        self.assertEqual(job["status"], "error")
+        self.assertEqual(self.fake.imported, [])
+        self.ensure.assert_not_called()
+
+    def test_failed_certificate_binding_can_retry_without_import(self):
+        self.bind.side_effect = TransferError("Ozon пока не видит SKU")
+        job = self.wait(self.t.start("wb1", "oz", ["3140-D1"], auto=True)["id"])
+        self.assertEqual(len(self.fake.imported), 2)
+        self.assertTrue(all(i.get("certificate_status") == "error" for i in job["items"] if i["status"] == "uploaded"))
+        # Status survives history reload.
+        self.t.jobs.clear()
+        self.assertEqual(next(i for i in self.t.get(job["id"])["items"] if i["status"] == "uploaded")["certificate_status"], "error")
+        self.bind.side_effect = None
+        self.t.bind_certificate(job["id"])
+        self.assertEqual(len(self.fake.imported), 2)
+        self.ensure.assert_called_once()
+        self.assertTrue(all(i.get("certificate_status") == "bound" for i in self.t.get(job["id"])["items"] if i["status"] == "uploaded"))
+
+    def test_creation_v2_schema_and_incomplete_response(self):
+        import base64
+        adapter = Ozon(self.cabs[2], self.t.data_dir)
+        adapter.post = mock.Mock(side_effect=[{"option": [{"name": "CERTIFICATE_COUNTRY", "required": True, "variants": [{"value": "KZ"}]}]}, {"params": []}, {"status": "COMPLETED", "certificate_id": 42, "params": [{"state": "VALID"}]}])
+        try:
+            self.assertEqual(ORIGINAL_ENSURE(adapter, self.t.settings()["certificate"], self.t.cert_files()), "42")
+            path, body = adapter.post.call_args.args
+            self.assertEqual(path, "/v2/product/certificate/create")
+            self.assertEqual(body["params"]["certificate_country"], "RU")
+            self.assertEqual(body["params"]["expired_date"], {"date": {"year": 2029, "month": 7, "day": 10}})
+            self.assertEqual(base64.b64decode(body["params"]["files"][0]["file_content"]), b"%PDF-1.4 test")
+            adapter.post = mock.Mock(side_effect=[{"option": []}, {"params": []}, {"status": "INCOMPLETE", "certificate_id": None, "params": [{"name": "NUMBER", "state": "INVALID", "error": "bad number"}]}])
+            with self.assertRaisesRegex(TransferError, "bad number"):
+                ORIGINAL_ENSURE(adapter, self.t.settings()["certificate"], self.t.cert_files())
+        finally:
+            adapter.close()
+
+    def test_certificate_metadata_does_not_reject_nested_or_alternative_fields(self):
+        adapter = Ozon(self.cabs[2], self.t.data_dir)
+        metadata = [
+            {"name": "INFINITE", "required": True},
+            {"name": "EXPIRED_DATE", "required": True, "oneof": [
+                {"name": "DATE", "required": True}, {"name": "INFINITE", "required": True}]},
+            {"name": "FILES", "required": True, "fields": [
+                {"name": "NAME", "required": True}, {"name": "FILE_CONTENT", "required": True}]},
+            {"name": "DATE", "required": True, "fields": [
+                {"name": "YEAR", "required": True}, {"name": "MONTH", "required": True},
+                {"name": "DAY", "required": True}]},
+            {"name": "NUMBER", "state": "INVALID", "error": "metadata is not create validation"},
+        ]
+        try:
+            for option, params in [(metadata, []), ([], metadata), (metadata, metadata)]:
+                with self.subTest(option=option, params=params):
+                    adapter.post = mock.Mock(side_effect=[{"option": option}, {"params": params},
+                        {"status": "COMPLETED", "certificate_id": 42, "params": [{"state": "VALID"}]}])
+                    self.assertEqual(ORIGINAL_ENSURE(adapter, self.t.settings()["certificate"], self.t.cert_files()), "42")
+                    self.assertEqual(adapter.post.call_count, 3)
+                    payload = adapter.post.call_args.args[1]["params"]
+                    self.assertEqual(payload["expired_date"], {"date": {"year": 2029, "month": 7, "day": 10}})
+                    self.assertTrue(payload["files"][0]["file_content"])
+                    self.assertNotIn("infinite", payload)
+        finally:
+            adapter.close()
+
+    def test_certificate_create_validates_required_fields_and_values(self):
+        adapter = Ozon(self.cabs[2], self.t.data_dir)
+        try:
+            for validation in [
+                {"name": "SKUS", "required": True, "state": "INVALID", "error": "skus required"},
+                {"name": "EXPIRED_DATE", "state": "INVALID"},
+                {"name": "FILES", "state": "VALID", "error": "bad file"},
+            ]:
+                with self.subTest(validation=validation):
+                    adapter.post = mock.Mock(side_effect=[{"option": []},
+                        {"params": [{"name": "SKUS", "required": True}]},
+                        {"status": "COMPLETED", "certificate_id": 42, "params": [validation]}])
+                    with self.assertRaisesRegex(TransferError, validation.get("error") or "INVALID"):
+                        ORIGINAL_ENSURE(adapter, self.t.settings()["certificate"], self.t.cert_files())
+                    self.assertEqual(adapter.post.call_count, 3)
+        finally:
+            adapter.close()
+
+    def test_changed_pdf_invalidates_cached_certificate(self):
+        self.wait(self.t.start("wb1", "oz", ["3140-D1"], auto=True)["id"])
+        Path(self.t.cert_files()[0]).write_bytes(b"%PDF-1.4 changed")
+        self.wait(self.t.start("wb1", "oz", ["3140-D1"], auto=True)["id"])
+        self.assertEqual(self.ensure.call_count, 2)
+
+    def test_duplicate_certificate_read_only_discovery_and_pagination(self):
+        adapter = Ozon(self.cabs[2], self.t.data_dir)
+        cfg = self.t.settings()["certificate"]
+        document = {"certificate_id": 42, "certificate_name": "Документ",
+                    "certificate_number": cfg["number"], "type_code": "declaration",
+                    "status_code": "approved", "accordance_type_code": "eaeu",
+                    "issue_date": cfg["issue_date"] + "T00:00:00Z",
+                    "expire_date": cfg["expire_date"] + "T00:00:00Z"}
+        adapter.post = mock.Mock(side_effect=[{"option": []}, {"params": []},
+            TransferError("400 FailedPrecondition: Сертификат с такими данными уже создан"),
+            {"result": {"certificates": [{**document, "certificate_id": 7, "certificate_number": "other"}], "page_count": 2}},
+            {"result": {"certificates": [document], "page_count": 2}}])
+        try:
+            self.assertEqual(ORIGINAL_ENSURE(adapter, cfg, self.t.cert_files()), "42")
+            self.assertTrue(adapter.certificate_reused)
+            calls = adapter.post.call_args_list
+            self.assertEqual([c.args[0] for c in calls[3:]], ["/v1/product/certificate/list"] * 2)
+            self.assertEqual(calls[-1].args[1], {"page": 2, "page_size": 100})
+            self.assertEqual(sum(c.args[0].endswith("/create") for c in calls), 1)
+        finally:
+            adapter.close()
+
+    def test_duplicate_certificate_does_not_guess_or_write(self):
+        adapter = Ozon(self.cabs[2], self.t.data_dir)
+        cfg = self.t.settings()["certificate"]
+        document = {"certificate_id": 42, "certificate_number": cfg["number"],
+                    "type_code": "declaration", "status_code": "approved",
+                    "accordance_type_code": "EAEU",
+                    "issue_date": cfg["issue_date"], "expire_date": cfg["expire_date"]}
+        try:
+            for rows in [[], [document, {**document, "certificate_id": 43}],
+                         [{**document, "issue_date": "2020-01-01"}],
+                         [{**document, "type_code": "certificate_of_conformity"}],
+                         [{**document, "accordance_type_code": "NATIONAL"}],
+                         [{**document, "status_code": "declined"}],
+                         [{**document, "certificate_number": cfg["number"].replace("/", "-")}],
+                         [{**document, "issue_date": None}]]:
+                with self.subTest(rows=rows):
+                    adapter.post = mock.Mock(return_value={"result": {"certificates": rows, "page_count": 1}})
+                    with self.assertRaises(TransferError):
+                        adapter.find_certificate(cfg)
+                    self.assertTrue(all(c.args[0] == "/v1/product/certificate/list" for c in adapter.post.call_args_list))
+            adapter.post = mock.Mock(return_value={"result": {"certificates": [document]}})
+            with self.assertRaisesRegex(TransferError, "пагинация"):
+                adapter.find_certificate(cfg)
+            adapter.post = mock.Mock(side_effect=[
+                {"result": {"certificates": [document], "page_count": 2}},
+                {"result": {"certificates": [], "page_count": 1}}])
+            with self.assertRaisesRegex(TransferError, "изменился"):
+                adapter.find_certificate(cfg)
+            adapter.post = mock.Mock(return_value={"result": {"certificates": [
+                {**document, "certificate_number": "  " + cfg["number"].lower() + "  "}], "page_count": 1}})
+            self.assertEqual(adapter.find_certificate(cfg), "42")
+            adapter.post = mock.Mock(side_effect=[{"option": []}, {"params": []}, TransferError("permission denied")])
+            with self.assertRaisesRegex(TransferError, "permission denied"):
+                ORIGINAL_ENSURE(adapter, cfg, self.t.cert_files())
+            self.assertEqual(adapter.post.call_count, 3)
+        finally:
+            adapter.close()
+
+    def test_reused_certificate_warning_persists_with_cabinet_cache(self):
+        calls = []
+        def reused(adapter, *_):
+            calls.append(adapter.cabinet.id)
+            adapter.certificate_reused = True
+            return "42"
+        with mock.patch("app.services.transfer.service.Ozon.ensure_certificate", new=reused):
+            for _ in range(2):
+                job = self.wait(self.t.start("wb1", "oz", ["3140-D1"], auto=True)["id"])
+                self.assertTrue(all("PDF не проверен" in i["certificate_message"] for i in job["items"] if i["status"] == "uploaded"))
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(self.t.settings()["certificate"]["cabinet_reused"]["oz"])
+
+    def test_bind_uses_skus_and_rejects_missing_products(self):
+        from app.services.transfer.mp_ozon import Ozon
+        adapter = Ozon(self.cabs[2], self.t.data_dir)
+        adapter.post = mock.Mock(side_effect=[{"items": [{"offer_id": "a", "id": 10, "sku": 22}]}, {"result": True}])
+        try:
+            ORIGINAL_BIND(adapter, {"certificate_id": "42"}, ["a"], [])
+            self.assertEqual(adapter.post.call_args.args[1], {"certificate_id": 42, "skus": ["22"]})
+            adapter.post = mock.Mock(return_value={"items": [{"offer_id": "a", "id": 10}]})
+            with self.assertRaisesRegex(TransferError, "SKU"):
+                ORIGINAL_BIND(adapter, {"certificate_id": "42"}, ["a"], [])
+            self.assertEqual(adapter.post.call_count, 1)
+        finally:
+            adapter.close()
+
+    def test_certificate_metadata_change_invalidates_ids(self):
+        cfg = self.t.settings()
+        cfg["certificate"]["cabinet_ids"] = {"oz": "42"}
+        self.t.save_settings(cfg)
+        self.t.update_settings({"certificate": {"number": "new"}})
+        self.assertNotIn("cabinet_ids", self.t.settings()["certificate"])
+
+    def test_automatic_certificate_is_only_for_wb_to_ozon(self):
+        job = self.wait(self.t.start("wb1", "oz", ["3140-D1"])["id"])
+        job["source_mp"] = "ozon"
+        target = mock.Mock()
+        target.upload.return_value = [{"offer_id": "3140-D1-32", "status": "ok", "message": "создан"}]
+        Path(self.t.cert_files()[0]).unlink()
+        self.t._upload(job, target, {}, job["items"], lambda _: None)
+        target.ensure_certificate.assert_not_called()
+        target.bind_certificate.assert_not_called()
+        target.upload.assert_called_once()
+
+    def test_source_marketplace_is_restored_from_history(self):
+        job = self.wait(self.t.start("wb1", "oz", ["3140-D1"])["id"])
+        self.t.jobs.clear()
+        restored = self.t.get(job["id"])
+        self.assertEqual(restored["source_mp"], "wildberries")
+        Path(self.t.cert_files()[0]).unlink()
+        self.t.upload(job["id"], None)
+        restored = self.wait(job["id"])
+        self.assertEqual(restored["status"], "error")
+        self.assertEqual(self.fake.imported, [])
+
+    def test_single_wb_size_has_ozon_suffix(self):
+        with mock.patch.dict(WB_CARD, {"sizes": [WB_CARD["sizes"][1]]}):
+            job = self.wait(self.t.start("wb1", "oz", ["3140-D1"])["id"])
+        self.assertEqual([i["offer_id"] for i in job["items"]], ["3140-D1-32"])
+
+    def test_pending_import_can_be_checked_and_bound_without_reimport(self):
+        pending = [{"offer_id": f"3140-D1-{size}", "status": "pending", "message": "pending", "task_id": 77} for size in (32, 34)]
+        with mock.patch.object(Ozon, "upload", return_value=pending) as upload:
+            job = self.wait(self.t.start("wb1", "oz", ["3140-D1"], auto=True)["id"])
+            self.assertEqual(upload.call_count, 1)
+            self.bind.assert_not_called()
+            ready = [{**item, "status": "ok", "message": "создан"} for item in pending]
+            with mock.patch.object(Ozon, "refresh_import", return_value=ready):
+                job = self.t.bind_certificate(job["id"])
+            self.assertEqual(upload.call_count, 1)
+        self.assertEqual(self.bind.call_args.args[1], ["3140-D1-32", "3140-D1-34"])
+        self.assertTrue(all(i["status"] in ("uploaded", "skipped") for i in job["items"]))
 
     def test_missing_extra_auto_and_category(self):
         cfg = self.t.settings()
         cfg["targets"]["ozon"]["extras"] = {}
         self.t.save_settings(cfg)
         job = self.wait(self.t.start("wb1", "oz", ["3140-D1"], auto=True)["id"])
-        it = next(i for i in job["items"] if i["offer_id"] == "3140-D1_32")
+        it = next(i for i in job["items"] if i["offer_id"] == "3140-D1-32")
         self.assertEqual(it["status"], "missing")                       # авто-выгрузки нет, пока не хватает данных
         self.assertIn("ТН ВЭД коды ЕАЭС", it["missing"])
         self.assertEqual(self.fake.imported, [])
