@@ -64,6 +64,14 @@ class ReplyService:
 
     def draft(self, item: InboxItem) -> ReplyDraft:
         if item.item_type.value == "review":
+            if item.marketplace == "ozon":
+                # Both marketplaces use the same editable individual phrase bank.
+                text, _facts = self.composer.compose(item)
+                text = re.sub(r"Wildberries|Вайлдберриз|\bWB\b", "Ozon", text, flags=re.IGNORECASE)
+                if "payment_issue" in _facts.aspects:
+                    # WB-specific cashback rules do not describe Ozon payments.
+                    text = "Здравствуйте! Спасибо за обратную связь. По вопросам оплаты и списания баллов обратитесь в поддержку Ozon — там проверят расчёты по вашему заказу."
+                return ReplyDraft(item_id=item.id, text=text, mode=PublicationMode.DRAFT, source="individual")
             if self.review_mode in ("individual", "ai"):
                 text = None
                 if self.review_mode == "ai" and self.ai is not None:
@@ -136,6 +144,8 @@ class ReplyService:
     def validate(self, text: str, item: InboxItem | None = None) -> list[str]:
         value = (text or "").strip()
         warnings: list[str] = []
+        if item and item.marketplace == "ozon" and re.search(r"Wildberries|Вайлдберриз|\bWB\b|вау[- ]?балл", value, re.IGNORECASE):
+            warnings.append("В ответе Ozon упомянут Wildberries или его программа баллов")
         if len(value) < 2:
             warnings.append("Ответ слишком короткий")
         if item and item.item_type.value == "review" and len(value) > 5000:

@@ -1,16 +1,17 @@
 /* WB OPS: раздел «Все отзывы» — фильтры, карточки отзывов и ответов, редактирование и отправка, групповые действия. */
-const createWBOPSList = (itemType = 'review') => {
+const createWBOPSList = (itemType = 'review', marketplace = '') => {
+  const isOzon = marketplace === 'ozon';
   const isQuestion = itemType === 'question';
-  const pagePath = isQuestion ? '/questions' : '/reviews';
+  const pagePath = isQuestion ? '/questions' : isOzon ? '/reviews/ozon' : '/reviews';
   const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
   const MP = {wildberries: ['wb', 'wb'], ozon: ['ozon', 'ozon'], yandex: ['ym', 'Я.М']};
   const METHOD_ICON = {ai: '🤖', individual: '🧩', templates: '📄', knowledge: '📚', manual: '✍️'};
-  const STATUS_CLS = {published: 'ok', approved: 'info', draft: '', nodraft: 'muted', rework: 'warn', error: 'bad'};
+  const STATUS_CLS = {published: 'ok', approved: 'info', draft: '', nodraft: 'muted', rework: 'warn', error: 'bad', moderation: 'info', rejected: 'bad'};
   const RATING_OPTIONS = [['', 'Рейтинг'], ['5', '★★★★★ 5'], ['4', '★★★★ 4'], ['3', '★★★ 3'], ['2', '★★ 2'], ['1', '★ 1'], ['1,2,3', 'Негатив 1–3★'], ['4,5', 'Позитив 4–5★']];
   const FILTER_KEYS = ['search', 'from', 'to', 'marketplace', 'cabinet_id', 'order_status', 'answer', 'rating', 'tag', 'sort'].filter(k => !isQuestion || !['rating', 'order_status', 'tag'].includes(k));
   const MONTHS = ['января', 'февраля', 'марта', 'апреля', 'мая', 'июня', 'июля', 'августа', 'сентября', 'октября', 'ноября', 'декабря'];
 
-  const st = {f: {sort: 'desc'}, page: 0, size: 50, meta: null, data: null, selected: new Set(), open: new Set(), editing: null, busy: new Set(), auto: null};
+  const st = {f: {sort: 'desc'}, page: 0, size: 50, meta: null, data: null, selected: new Set(), open: new Set(), editing: null, busy: new Set(), auto: null, syncError: '', syncWarnings: []};
   let root = null, searchTimer = null, loadSeq = 0;
   const photos = {};            // WB ID → ссылка на фото (или null — фото нет)
 
@@ -43,6 +44,7 @@ const createWBOPSList = (itemType = 'review') => {
   function readUrl() {
     const p = new URLSearchParams(location.search);
     FILTER_KEYS.forEach(k => { if (p.get(k)) st.f[k] = p.get(k); });
+    if (marketplace) st.f.marketplace = marketplace;
     st.page = Math.max(0, (+p.get('page') || 1) - 1);
     if (+p.get('size')) st.size = +p.get('size');
   }
@@ -58,10 +60,11 @@ const createWBOPSList = (itemType = 'review') => {
     const p = new URLSearchParams();
     FILTER_KEYS.forEach(k => { if (st.f[k]) p.set(k === 'from' ? 'from' : k === 'to' ? 'to' : k, st.f[k]); });
     p.set('item_type', itemType);
+    if (marketplace) p.set('marketplace', marketplace);
     Object.entries(extra).forEach(([k, v]) => p.set(k, v));
     return p.toString();
   };
-  const activeFilters = () => FILTER_KEYS.filter(k => k !== 'sort' && st.f[k]).length;
+  const activeFilters = () => FILTER_KEYS.filter(k => k !== 'sort' && !(marketplace && k === 'marketplace') && st.f[k]).length;
 
   // ---------------------------------------------------------------- каркас
   async function render(section) {
@@ -79,7 +82,7 @@ const createWBOPSList = (itemType = 'review') => {
       <div class="rv-list" data-list aria-live="polite"><p class="muted">Загрузка…</p></div>
       <div class="rv-bulk" data-bulk hidden></div>`;
     bindHead();
-    if (isQuestion) root.querySelector('[data-auto]').hidden = true;
+    if (isQuestion || isOzon) root.querySelector('[data-auto]').hidden = true;
     else loadAuto();
     await load(true);
   }
@@ -123,7 +126,7 @@ const createWBOPSList = (itemType = 'review') => {
   }
 
   async function loadPhotos() {
-    const need = [...new Set(st.data.items.map(i => i.product_id).filter(n => n && !(n in photos)))];
+    const need = [...new Set(st.data.items.filter(i => i.marketplace === 'wildberries').map(i => i.product_id).filter(n => n && !(n in photos)))];
     if (!need.length) return;
     try {
       const d = await api(`/api/wb/images?nm=${need.join(',')}`);
@@ -141,12 +144,12 @@ const createWBOPSList = (itemType = 'review') => {
     const chip = (key, label, n) => `<button type="button" class="rv-count ${st.f.answer === key || (!key && !st.f.answer) ? 'on' : ''}" data-count="${key}">${label} <b>${n}</b></button>`;
     root.querySelector('[data-counters]').innerHTML = chip('', 'Все', total) + chip('unanswered', 'Без ответа', c.unanswered) +
       (c.rework ? chip('rework', 'На доработке', c.rework) : '') + (c.error ? chip('error', 'Ошибка отправки', c.error) : '') + chip('published', 'Отвечено', c.published) +
-      (!isQuestion && st.meta && st.meta.complaints ? `<a class="rv-count rv-complaints" href="/complaints" data-nav="complaints">Жалобы к подаче <b>${st.meta.complaints}</b> →</a>` : '');
+      (!isQuestion && !isOzon && st.meta && st.meta.complaints ? `<a class="rv-count rv-complaints" href="/complaints" data-nav="complaints">Жалобы к подаче <b>${st.meta.complaints}</b> →</a>` : '');
     root.querySelectorAll('[data-count]').forEach(b => b.onclick = () => setFilter('answer', b.dataset.count));
   }
   function drawBanner() {
     const off = st.meta && st.meta.publishing && !st.meta.publishing.enabled;
-    root.querySelector('[data-banner]').innerHTML = off ? '<div class="rv-banner">Отправка в маркетплейс выключена (режим черновиков): ответы можно править и одобрять, но кнопка «Отправить» недоступна. Включается в файле настроек сервиса.</div>' : '';
+    root.querySelector('[data-banner]').innerHTML = (st.syncError ? `<div class="rv-banner rv-error" role="alert">${esc(st.syncError)}</div>` : '') + (st.syncWarnings.length ? `<div class="rv-banner" role="status">Отзывы загружены с предупреждениями:<br>${st.syncWarnings.map(esc).join('<br>')}</div>` : '') + (off ? '<div class="rv-banner">Отправка в маркетплейс выключена (режим черновиков): ответы можно править и одобрять, но кнопка «Отправить» недоступна. Включается в файле настроек сервиса.</div>' : '');
   }
   async function loadAuto() {
     const b = root.querySelector('[data-auto]');
@@ -165,18 +168,35 @@ const createWBOPSList = (itemType = 'review') => {
     } catch (e) { toast(e.message); }
     b.disabled = false; loadAuto();
   }
+  async function syncOzon(cabinet, progress) {
+    const path = `/api/ozon/sync/${encodeURIComponent(cabinet.id)}`;
+    let result = await api(path, {method: 'POST'});
+    while (result.status === 'running') {
+      progress(`Загрузка Ozon: ${cabinet.name} · получено ${Number(result.received) || 0}…`);
+      await new Promise(resolve => setTimeout(resolve, 2000));
+      result = await api(`${path}/status`);
+    }
+    if (result.status === 'error') throw new Error(result.error || 'Не удалось загрузить отзывы Ozon');
+    if (result.status !== 'completed') throw new Error('Загрузка Ozon не завершена. Нажмите «Обновить список», чтобы продолжить.');
+    if (Array.isArray(result.warnings)) st.syncWarnings.push(...result.warnings.filter(Boolean).map(warning => `${cabinet.name}: ${warning}`));
+    return Number(result.received) || 0;
+  }
   async function syncAll() {
     const b = root.querySelector('[data-sync]');
-    const cabs = (st.meta?.cabinets || []).filter(c => c.supported && c.token_configured && (c.reviews || c.questions));
-    if (!cabs.length) { toast('Нет подключённых кабинетов Wildberries с ключом — добавьте в «Кабинетах маркетплейсов»'); return; }
+    if (b.disabled) return;
+    const cabs = (st.meta?.cabinets || []).filter(c => (isOzon ? c.marketplace === 'ozon' : c.marketplace === 'wildberries') && c.supported && c.token_configured && (isOzon ? c.reviews : (c.reviews || c.questions)));
+    if (!cabs.length) { toast(`Нет подключённых кабинетов ${isOzon ? 'Ozon' : 'Wildberries'} с ключом — добавьте в «Кабинетах маркетплейсов»`); return; }
     b.disabled = true;
+    st.syncWarnings = [];
     let received = 0; const errors = [];
     for (const [i, c] of cabs.entries()) {
       b.textContent = `Загрузка ${i + 1}/${cabs.length}…`;
-      try { received += (await api(`/api/sync/${encodeURIComponent(c.id)}`, {method: 'POST'})).received; }
+      try { received += isOzon ? await syncOzon(c, text => { b.textContent = text; }) : (await api(`/api/sync/${encodeURIComponent(c.id)}`, {method: 'POST'})).received; }
       catch (e) { errors.push(`${c.name}: ${e.message}`); }
     }
     b.disabled = false; b.textContent = 'Обновить список';
+    st.syncError = errors.length ? `Ошибки обновления: ${errors.join('; ')}` : '';
+    drawBanner();
     toast(errors.length ? `Получено ${received}. Ошибки: ${errors.join('; ')}` : `Готово: получено новых ${received}`);
     load(true);
   }
@@ -198,13 +218,13 @@ const createWBOPSList = (itemType = 'review') => {
     const tagMeta = Object.fromEntries((m.tags || []).map(t => [t.tag, t]));
     const polarityTitle = {positive: 'хвалят', negative: 'жалуются', any: 'любое'};
     root.querySelector('[data-filters]').innerHTML = `
-      <label class="rv-search"><span class="sr">Поиск</span><input type="search" data-search placeholder="Поиск по тексту, имени, товару, артикулу или WB ID…" value="${esc(f.search || '')}"><span aria-hidden="true">⌕</span></label>
+      <label class="rv-search"><span class="sr">Поиск</span><input type="search" data-search placeholder="Поиск по тексту, имени, товару, артикулу или ${isOzon ? 'Ozon' : 'WB'} ID…" value="${esc(f.search || '')}"><span aria-hidden="true">⌕</span></label>
       <div class="rv-pop-wrap"><button type="button" class="rv-range ${f.from || f.to ? 'set' : ''}" data-range aria-haspopup="dialog">📅 ${esc(range)}</button>
         <div class="rv-pop rv-range-pop" hidden role="dialog" aria-label="Диапазон дат">
           <div class="rv-presets">${[['today', 'Сегодня'], ['7', '7 дней'], ['30', '30 дней'], ['month', 'Этот месяц'], ['90', '90 дней'], ['all', 'Всё время']].map(([k, t]) => `<button type="button" data-preset="${k}">${t}</button>`).join('')}</div>
           <div class="rv-range-inputs"><label>с<input type="date" data-from value="${esc(f.from || '')}"></label><label>по<input type="date" data-to value="${esc(f.to || '')}"></label></div>
           <div class="rv-pop-actions"><button type="button" class="btn" data-range-apply>Применить</button><button type="button" class="btn secondary" data-range-clear>Сбросить</button></div></div></div>
-      ${sel('marketplace', 'Маркетплейс', Object.entries(m.marketplaces || {}))}
+      ${marketplace ? '' : sel('marketplace', 'Маркетплейс', Object.entries(m.marketplaces || {}))}
       ${sel('cabinet_id', 'Кабинеты', cabinets.map(c => [c.id, c.name]))}
       ${isQuestion ? '' : sel('order_status', 'Статус', Object.entries(m.order_statuses || {}))}
       ${sel('answer', 'Статус ответа', Object.entries(m.answer_statuses || {}))}
@@ -234,7 +254,7 @@ const createWBOPSList = (itemType = 'review') => {
     });
     box.querySelectorAll('[data-clear]').forEach(b => b.onclick = e => { e.stopPropagation(); setFilter(b.dataset.clear, ''); });
     const reset = box.querySelector('[data-reset]');
-    if (reset) reset.onclick = () => { st.f = {sort: st.f.sort || 'desc'}; st.page = 0; load(); };
+    if (reset) reset.onclick = () => { st.f = {sort: st.f.sort || 'desc', ...(marketplace ? {marketplace} : {})}; st.page = 0; load(); };
     // даты
     const rangeBtn = box.querySelector('[data-range]'), rangePop = box.querySelector('.rv-range-pop');
     rangeBtn.onclick = e => { e.stopPropagation(); const open = rangePop.hidden; box.querySelectorAll('.rv-pop').forEach(p => p.hidden = true); rangePop.hidden = !open; };
@@ -287,10 +307,10 @@ const createWBOPSList = (itemType = 'review') => {
     const d = st.data, list = root.querySelector('[data-list]');
     if (!d.items.length) {
       list.innerHTML = `<div class="rv-empty"><b>${activeFilters() ? 'По фильтрам ничего не найдено' : (isQuestion ? 'Вопросов пока нет' : 'Отзывов пока нет')}</b>
-        <p class="muted">${activeFilters() ? 'Измените или сбросьте фильтры.' : (isQuestion ? 'Нажмите «Обновить список», чтобы загрузить вопросы из Wildberries.' : 'Нажмите «Обновить список», чтобы загрузить отзывы из Wildberries, или загрузите историю в «Импорте отзывов».')}</p></div>`;
+        <p class="muted">${activeFilters() ? 'Измените или сбросьте фильтры.' : (isOzon ? 'Нажмите «Обновить список», чтобы загрузить отзывы из Ozon.' : isQuestion ? 'Нажмите «Обновить список», чтобы загрузить вопросы из Wildberries.' : 'Нажмите «Обновить список», чтобы загрузить отзывы из Wildberries, или загрузите историю в «Импорте отзывов».')}</p></div>`;
       return;
     }
-    const allOnPage = d.items.length && d.items.every(i => st.selected.has(i.id));
+    const allOnPage = d.items.length && d.items.filter(i => !ozonReadOnly(i)).length && d.items.filter(i => !ozonReadOnly(i)).every(i => st.selected.has(i.id));
     const pages = Math.max(1, Math.ceil(d.total / st.size));
     list.innerHTML = `<div class="rv-row rv-th"><label class="rv-cb"><input type="checkbox" data-select-all ${allOnPage ? 'checked' : ''} aria-label="Выбрать все на странице"></label>
         <button type="button" class="rv-sort" data-sort aria-label="Сортировка по дате">Дата ${st.f.sort === 'asc' ? '↑' : '↓'}</button><div>Товар</div><div>${isQuestion ? 'Вопрос' : 'Отзыв'}</div><div>Ответ</div></div>
@@ -332,19 +352,21 @@ const createWBOPSList = (itemType = 'review') => {
     return links ? `<div class="rv-review-photos">${links}</div>` : '';
   }
 
+  const ozonReadOnly = i => i?.marketplace === 'ozon' && ['published', 'moderation', 'rejected'].includes(i.status);
   function rowHtml(i) {
     const [d1, d2, d3] = dateParts(i.created_at);
     const mp = MP[i.marketplace] || ['', i.marketplace];
     const wbUrl = i.marketplace === 'wildberries' && i.product_id ? `https://www.wildberries.ru/catalog/${i.product_id}/detail.aspx` : '';
     const longText = (i.text || '').length > 160, open = st.open.has(i.id), openAns = st.open.has('a:' + i.id);
-    const editing = st.editing === i.id, busy = st.busy.has(i.id);
+    const readOnly = ozonReadOnly(i);
+    const editing = st.editing === i.id && !readOnly, busy = st.busy.has(i.id);
     const canSend = st.meta?.publishing?.enabled;
     const warn = i.warnings && i.warnings.length;
     return `<div class="rv-row ${st.selected.has(i.id) ? 'sel' : ''}" data-id="${esc(i.id)}">
-      <label class="rv-cb rv-cell"><input type="checkbox" data-select="${esc(i.id)}" ${st.selected.has(i.id) ? 'checked' : ''} aria-label="Выбрать запись"></label>
+      <label class="rv-cb rv-cell"><input type="checkbox" data-select="${esc(i.id)}" ${st.selected.has(i.id) ? 'checked' : ''} ${readOnly ? 'disabled' : ''} aria-label="Выбрать запись"></label>
       <div class="rv-cell rv-date">${d1}<br>${d2}<br>${d3}</div>
       <div class="rv-cell rv-product">
-        <div class="rv-photo" data-photo="${i.product_id || ''}">${photos[i.product_id] ? `<img loading="lazy" src="${esc(photos[i.product_id])}" alt="" onerror="this.remove()">` : ''}<span aria-hidden="true">👖</span></div>
+        <div class="rv-photo" data-photo="${i.marketplace === 'wildberries' ? i.product_id || '' : ''}">${i.marketplace === 'wildberries' && photos[i.product_id] ? `<img loading="lazy" src="${esc(photos[i.product_id])}" alt="" onerror="this.remove()">` : ''}<span aria-hidden="true">👖</span></div>
         <div class="rv-pinfo"><div class="rv-badges"><span class="rv-mp ${mp[0]}">${esc(mp[1])}</span><span class="rv-cab">${esc(i.cabinet_name)}</span></div>
           <div class="rv-pname" title="${esc(i.product_name)}">${esc(i.product_name || 'Товар')}</div>
           <div class="rv-art"><span>${esc([i.vendor_code, i.product_id].filter(Boolean).join(' · '))}</span>${wbUrl ? `<a href="${wbUrl}" target="_blank" rel="noopener" aria-label="Открыть товар на Wildberries" title="Открыть на Wildberries">↗</a>` : ''}</div></div></div>
@@ -361,15 +383,15 @@ const createWBOPSList = (itemType = 'review') => {
         <div class="rv-ahead">${i.method_title ? `<span class="rv-method">${METHOD_ICON[i.method] || ''} ${esc(i.method_title)}</span>` : ''}
           <span class="rv-status ${STATUS_CLS[i.status] || ''}">${i.status === 'published' ? '✓ ' : ''}${esc(i.status_title)}${i.status === 'published' && i.published_at ? ` ${shortDate(i.published_at)}` : ''}</span>
           ${warn ? `<span class="rv-warn" tabindex="0" title="${esc(i.warnings.join('\n'))}" aria-label="Есть замечания">ⓘ</span>` : ''}
-          ${i.status !== 'published' && !editing ? `<button type="button" class="rv-icon" data-edit="${esc(i.id)}" aria-label="Изменить ответ" title="Изменить">✎</button>` : ''}</div>
+          ${i.status !== 'published' && !readOnly && !editing ? `<button type="button" class="rv-icon" data-edit="${esc(i.id)}" aria-label="Изменить ответ" title="Изменить">✎</button>` : ''}</div>
         ${editing ? `<textarea data-text rows="6" maxlength="5000" aria-label="Текст ответа" ${busy ? 'readonly' : ''}>${esc(i.pending ?? i.answer)}</textarea>
             <div class="rv-counter"><span data-len>${(i.pending ?? i.answer).length}</span> / 5000 · Ctrl+Enter — сохранить</div>
             <div class="rv-actions"><button type="button" class="btn" data-save ${busy ? 'disabled' : ''}>Сохранить</button><button type="button" class="btn secondary" data-cancel>Отмена</button>
               ${canSend ? `<button type="button" class="btn secondary" data-send ${busy ? 'disabled' : ''}>Отправить</button>` : ''}</div>`
-          : `${i.answer ? `<div class="rv-atext ${openAns ? 'open' : ''}">${esc(i.answer)}</div>${i.answer.length > 170 ? `<button type="button" class="rv-more" data-toggle="a:${esc(i.id)}">${openAns ? 'свернуть' : 'подробнее'}</button>` : ''}` : '<p class="muted">Черновика нет — нажмите «Составить».</p>'}
+          : `${i.answer ? `<div class="rv-atext ${openAns ? 'open' : ''}">${esc(i.answer)}</div>${i.answer.length > 170 ? `<button type="button" class="rv-more" data-toggle="a:${esc(i.id)}">${openAns ? 'свернуть' : 'подробнее'}</button>` : ''}` : readOnly ? '<p class="muted">Текст ответа недоступен.</p>' : '<p class="muted">Черновика нет — нажмите «Составить».</p>'}
             ${warn ? `<div class="rv-warnbox">${i.warnings.map(esc).join('<br>')}</div>` : ''}
             ${i.moderation_comment ? `<div class="rv-note">Комментарий: ${esc(i.moderation_comment)}</div>` : ''}
-            ${i.status === 'published' ? `<div class="rv-sent muted">Отправлен${i.published_by ? ` · ${esc(i.published_by)}` : ''}</div>`
+            ${readOnly && i.status !== 'published' ? `<div class="rv-sent muted">${esc(i.status_title)}</div>` : i.status === 'published' ? `<div class="rv-sent muted">Отправлен${i.published_by ? ` · ${esc(i.published_by)}` : ''}</div>`
               : `<div class="rv-actions">${canSend && i.answer ? `<button type="button" class="btn rv-send" data-send ${busy || warn ? 'disabled' : ''} title="${warn ? 'Сначала исправьте замечания' : 'Одобрить и отправить в маркетплейс'}">${busy ? 'Отправка…' : 'Отправить'}</button>` : ''}
                 ${!canSend && i.answer && i.status !== 'approved' ? `<button type="button" class="btn secondary" data-approve ${busy ? 'disabled' : ''}>Одобрить</button>` : ''}
                 <button type="button" class="btn secondary" data-regen ${busy ? 'disabled' : ''} title="Составить ответ заново">${i.answer ? '↻ Заново' : 'Составить'}</button></div>`}`}
@@ -388,7 +410,7 @@ const createWBOPSList = (itemType = 'review') => {
     const list = root.querySelector('[data-list]');
     list.querySelector('[data-sort]').onclick = () => { st.f.sort = st.f.sort === 'asc' ? 'desc' : 'asc'; st.page = 0; load(); };
     list.querySelector('[data-select-all]').onchange = e => {
-      st.data.items.forEach(i => e.target.checked ? st.selected.add(i.id) : st.selected.delete(i.id));
+      st.data.items.forEach(i => e.target.checked && !ozonReadOnly(i) ? st.selected.add(i.id) : st.selected.delete(i.id));
       drawList(); drawBulk();
     };
     list.querySelector('[data-size]').onchange = e => { st.size = +e.target.value; st.page = 0; load(); };
@@ -402,7 +424,7 @@ const createWBOPSList = (itemType = 'review') => {
       e.target.checked ? st.selected.add(id) : st.selected.delete(id);
       row.classList.toggle('sel', e.target.checked); drawBulk();
       const all = root.querySelector('[data-select-all]');
-      if (all) all.checked = st.data.items.every(i => st.selected.has(i.id));
+      if (all) all.checked = st.data.items.filter(i => !ozonReadOnly(i)).every(i => st.selected.has(i.id));
     };
     row.querySelectorAll('[data-toggle]').forEach(b => b.onclick = () => {
       const key = b.dataset.toggle; st.open.has(key) ? st.open.delete(key) : st.open.add(key); redrawRow(id);
@@ -432,7 +454,7 @@ const createWBOPSList = (itemType = 'review') => {
 
   // ---------------------------------------------------------------- действия
   async function refreshItem(id) {
-    const d = await api(`/api/reviews?item_type=${itemType}&search=${encodeURIComponent(id)}&limit=5`).catch(() => null);
+    const d = await api(`/api/reviews?item_type=${itemType}${marketplace ? '&marketplace=' + marketplace : ''}&search=${encodeURIComponent(id)}&limit=5`).catch(() => null);
     const fresh = d && d.items.find(x => x.id === id);
     const idx = st.data.items.findIndex(x => x.id === id);
     if (fresh && idx >= 0) {
@@ -463,13 +485,14 @@ const createWBOPSList = (itemType = 'review') => {
   async function regenerate(id) {
     await withBusy(id, async () => {
       const it = item(id);
-      if (it && !it.answer) await api('/api/replies/draft', {method: 'POST', body: (await api(`/api/inbox?item_type=${itemType}&search=${encodeURIComponent(id)}&limit=1`))[0]});
+      if (it && !it.answer) await api('/api/replies/draft', {method: 'POST', body: (await api(`/api/inbox?item_type=${itemType}${marketplace ? '&marketplace=' + marketplace : ''}&search=${encodeURIComponent(id)}&limit=1`))[0]});
       else await api(`/api/replies/drafts/${encodeURIComponent(id)}/regenerate`, {method: 'POST'});
       toast('Ответ составлен заново');
     });
   }
   async function sendOne(id, text) {
     const it = item(id);
+    if (ozonReadOnly(it)) throw new Error('Ответ Ozon уже отправлен — проверьте его статус в кабинете Ozon');
     const body = (text ?? it.answer ?? '').trim();
     if (body.length < 2) throw new Error('Пустой ответ');
     await api(`/api/replies/check/${encodeURIComponent(id)}`, {method: 'POST', body: {text: body}}).then(r => { if (!r.ok) throw new Error('Замечания: ' + r.warnings.join('; ')); });
@@ -506,13 +529,14 @@ const createWBOPSList = (itemType = 'review') => {
     if (sendBtn) sendBtn.onclick = bulkSend;
   }
   async function groupAction(action, done) {
-    const ids = [...st.selected];
+    const ids = [...st.selected].filter(id => !ozonReadOnly(item(id)));
+    if (!ids.length) { toast('Нет выбранных отзывов, доступных для обработки'); return; }
     try { await api('/api/replies/group-action', {method: 'POST', body: {item_ids: ids, action}}); toast(`${done}: ${ids.length}`); }
     catch (e) { toast(e.message); }
     load();
   }
   async function bulkSend() {
-    const ids = [...st.selected].filter(id => { const i = item(id); return !i || i.status !== 'published'; });
+    const ids = [...st.selected].filter(id => { const i = item(id); return !ozonReadOnly(i) && (!i || i.status !== 'published'); });
     const bar = root.querySelector('[data-bulk]'), state = bar.querySelector('[data-bulk-state]');
     if (!ids.length) { toast('Среди выбранных нет неотправленных ответов'); return; }
     if (bar.dataset.armed !== '1') {
@@ -617,3 +641,5 @@ const createWBOPSList = (itemType = 'review') => {
 };
 window.WBOPSReviews = createWBOPSList();
 window.WBOPSQuestions = createWBOPSList('question');
+
+window.WBOPSOzonReviews = createWBOPSList('review', 'ozon');

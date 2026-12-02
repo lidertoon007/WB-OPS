@@ -131,6 +131,21 @@ class ProductionAccessTests(unittest.TestCase):
             self.assertEqual(remote.get("/api/team", headers={"X-Forwarded-For": "127.0.0.1", **proxy}).status_code, 401)
         self.assertEqual(client.post("/api/team/login", headers={"Origin": "https://evil.example", "X-Forwarded-Proto": "https", "X-Forwarded-Host": "evil.example"}, json={}).status_code, 403)
 
+    def test_ozon_reviews_direct_route_requires_login_and_injects_navigation(self):
+        client = TestClient(self.m.app, base_url="https://temporary.example", client=("127.0.0.1", 5000))
+        response = client.get("/reviews/ozon", follow_redirects=False)
+        self.assertEqual(response.status_code, 303)
+        self.assertEqual(response.headers["location"], "/join")
+        self.m.team.create_user("ozon-reader", "Ozon reader password 123", role="member")
+        self.assertEqual(client.post("/api/team/login", json={"login": "ozon-reader", "password": "Ozon reader password 123"}).status_code, 200)
+        for _ in range(2):  # direct load and refresh both serve the full SPA shell
+            response = client.get("/reviews/ozon")
+            self.assertEqual(response.status_code, 200)
+            self.assertIn("/reviews/ozon", self.m.DASHBOARD_PATHS)
+            self.assertIn("createWBOPSList('review', 'ozon')", response.text)
+            self.assertIn("ozon.href = '/reviews/ozon'", response.text)
+            self.assertIn("ozon.dataset.nav = 'reviews-ozon'", response.text)
+
     def test_standard_loopback_tunnel_origin_and_http_cookie(self):
         self.m.team.create_user("tunnel-admin", "Tunnel safe password 123", role="owner")
         for host in ("127.0.0.1", "localhost", "[::1]"):
