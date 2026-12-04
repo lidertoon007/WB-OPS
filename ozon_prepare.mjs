@@ -1,0 +1,10 @@
+import fs from 'node:fs/promises';
+import { FileBlob, SpreadsheetFile } from '@oai/artifact-tool';
+const rows=JSON.parse(await fs.readFile('ozon_rows.json','utf8'));
+const wb=await SpreadsheetFile.importXlsx(await FileBlob.load('ozon_stock_template.xlsx'));
+const sh=wb.worksheets.getItemAt(0);
+sh.getRange(`A4:D${rows.length+3}`).values=rows;
+wb.recalculate();
+const out=await SpreadsheetFile.exportXlsx(wb);
+await out.save('ozon_stock_update.xlsx');
+console.log('exported',rows.length);
