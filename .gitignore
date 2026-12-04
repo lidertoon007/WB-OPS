@@ -36,3 +36,7 @@ app/knowledge/wb_cards.json
 *.db
 # черновики и скриншоты
 _wip/
+
+# локальные Git worktree и страховочные снимки merge
+.worktrees/
+merge-preservation-*/

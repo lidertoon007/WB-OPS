@@ -94,5 +94,3 @@ window.WBOPSOzonMerges = {async render(root) {
   try {const d=await api('');if(!active())return;el('[data-cab]').innerHTML=(d.cabinets||[]).map(c=>`<option value="${esc(c.id)}">${esc(c.name)}</option>`).join('');if(d.cabinets?.length)await load();else {loading=false;paint();message('Нет активных кабинетов Ozon с Client ID и API-ключом',true);}}
   catch(e){if(active()){loading=false;paint();message(e.message,true);}}
 }};
-
-

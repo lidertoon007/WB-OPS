@@ -19,6 +19,7 @@ import time
 import unicodedata
 from collections import defaultdict
 from datetime import date
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from zipfile import ZipFile
 
@@ -48,6 +49,22 @@ class NomenclatureError(Exception):
 
 class MergeUnknownError(NomenclatureError):
     """A move may have reached WB; never automatically retry it."""
+
+
+class MergeRejectedError(NomenclatureError):
+    def __init__(self, message, status_code):
+        super().__init__(message)
+        self.status_code = status_code
+
+
+class CardsFetchTransientError(NomenclatureError):
+    def __init__(self, message, retry_after=0):
+        super().__init__(message)
+        self.retry_after = retry_after
+
+
+class CardsPreflightUnavailableError(NomenclatureError):
+    """All read-only preflight attempts failed; no move intent has been claimed."""
 
 
 def _read_csv(path: Path) -> tuple[list[str], list[dict]]:
@@ -590,29 +607,55 @@ class Nomenclature:
         return accounts
 
     @staticmethod
+    def _cards_retry_after(value):
+        """Support HTTP seconds/date, with a bounded wait even for bad headers."""
+        try:
+            seconds = float(value)
+        except (TypeError, ValueError):
+            try:
+                seconds = parsedate_to_datetime(value).timestamp() - time.time()
+            except (TypeError, ValueError, OverflowError):
+                return 0
+        return min(10.0, seconds) if seconds >= 0 else 0
+
+    @staticmethod
     def _fetch_cards(client, cabinet_id, name, token):
         cards, cursor = [], {"limit": 100}
         for _ in range(500):
             r = client.post(CARDS_URL, headers={"Authorization": token},
                             json={"settings": {"cursor": cursor, "filter": {"withPhoto": -1}}})
             if r.status_code in (401, 403):
-                raise NomenclatureError("Токен кабинета не даёт доступа к категории «Контент»")
+                raise NomenclatureError(f"Токен кабинета не даёт доступа к категории «Контент» (HTTP {r.status_code})")
             if r.status_code == 429:
-                raise NomenclatureError("WB ограничил частоту запросов. Повторите позднее")
+                raise CardsFetchTransientError("WB ограничил частоту загрузки карточек (HTTP 429)",
+                                               Nomenclature._cards_retry_after(r.headers.get("Retry-After")))
+            if 500 <= r.status_code <= 599:
+                raise CardsFetchTransientError(f"Сбой сервера WB при загрузке карточек (HTTP {r.status_code})",
+                                               Nomenclature._cards_retry_after(r.headers.get("Retry-After")))
             r.raise_for_status()
             res = r.json()
+            if not isinstance(res, dict):
+                raise ValueError("invalid cards response")
             if res.get("error"):
                 raise NomenclatureError("WB не смог загрузить карточки кабинета")
-            page = res.get("cards") or []
+            page = res.get("cards")
+            if not isinstance(page, list) or any(not isinstance(card, dict) for card in page):
+                raise ValueError("invalid cards page")
             for card in page:
-                photo = ((card.get("photos") or [{}])[0] or {})
+                photos, sizes = card.get("photos") or [], card.get("sizes") or []
+                if (not isinstance(photos, list) or any(not isinstance(p, dict) for p in photos)
+                        or not isinstance(sizes, list) or any(not isinstance(s, dict) for s in sizes)):
+                    raise ValueError("invalid card attributes")
+                photo = (photos or [{}])[0]
                 cards.append({"nm": card.get("nmID"), "imt_id": card.get("imtID"),
                               "subject_id": card.get("subjectID"), "vendor": card.get("vendorCode") or "",
                               "title": card.get("title") or "", "brand": card.get("brand") or "",
                               "subject": card.get("subjectName") or "", "cabinet_id": cabinet_id, "cabinet": name,
                               "photo": photo.get("c246x328") or photo.get("tm") or photo.get("big") or "",
-                              "sizes": [s.get("techSize") for s in card.get("sizes") or [] if s.get("techSize")]})
+                              "sizes": [s.get("techSize") for s in sizes if s.get("techSize")]})
             nxt = res.get("cursor") or {}
+            if not isinstance(nxt, dict):
+                raise ValueError("invalid cards cursor")
             if len(page) < 100:
                 return cards
             if not nxt.get("updatedAt") or not nxt.get("nmID"):
@@ -620,6 +663,33 @@ class Nomenclature:
             cursor = {"limit": 100, "updatedAt": nxt["updatedAt"], "nmID": nxt["nmID"]}
             time.sleep(0.7)
         raise NomenclatureError("Слишком большой список карточек; загрузка не завершена")
+
+    def _fetch_cards_preflight(self, client, account, attempts=3):
+        """Retry only reads, restarting the complete pagination on each attempt."""
+        cabinet, name, _ = account
+        prefix = f"Кабинет «{name}» ({cabinet})"
+        for attempt in range(attempts):
+            delay = 0
+            try:
+                return self._fetch_cards(client, *account)
+            except CardsFetchTransientError as exc:
+                reason, delay = str(exc), exc.retry_after
+            except httpx.TimeoutException:
+                reason = "тайм-аут загрузки карточек WB"
+            except httpx.HTTPStatusError as exc:
+                # All retryable statuses were classified inside _fetch_cards.
+                raise NomenclatureError(f"{prefix}: WB отклонил загрузку карточек (HTTP {exc.response.status_code}); проверьте доступ кабинета") from exc
+            except httpx.RequestError as exc:
+                # Exception messages may contain URL/header values; expose only type.
+                reason = f"ошибка соединения с WB ({type(exc).__name__})"
+            except ValueError:
+                reason = "некорректный JSON или структура ответа WB"
+            except NomenclatureError as exc:
+                raise NomenclatureError(f"{prefix}: {exc}") from exc
+            if attempt + 1 == attempts:
+                raise CardsPreflightUnavailableError(f"{prefix}: {reason}; исчерпаны {attempts} попытки. "
+                                                     "Изменения кабинета не отправлены; повторите попытку позднее")
+            time.sleep(min(10.0, max(0.7 * 2 ** attempt, delay)))
 
     def _save_cards(self, data):
         self.cards_path.parent.mkdir(parents=True, exist_ok=True)
@@ -893,14 +963,15 @@ class Nomenclature:
             for group in groups:
                 if any(counts[n] > 1 for n in group["nm_ids"] if n is not None):
                     group.update(valid=False, error="nmID повторяется в файле; карточка может участвовать только в одной группе")
-                # A target detached by another group has a new, as yet unknown imtID.
-                # Do not submit a join with the old target: it would undo exact membership.
-                if group.get("kind") == "group" and any(
-                        other is not group and other.get("valid") and group.get("target_nm") in other.get("exits", [])
-                        for other in groups):
-                    group.update(valid=False, error="Цель этой группы должна выйти из другой склейки; сначала отделите её, обновите WB и загрузите Excel заново")
                 if group["valid"]:
                     group["baseline"] = self._merge_baseline(group, cached)
+            detach_ids = {(g["cabinet_id"], nm) for g in groups if g["valid"] for nm in g["exits"]}
+            for group in groups:
+                if group["valid"]:
+                    group["detached_members"] = [nm for nm in group["nm_ids"]
+                                                 if (group["cabinet_id"], nm) in detach_ids]
+                    if group["detached_members"] and group["kind"] == "group":
+                        group.update(join_needed=True, no_api=False)
             preview_id = secrets.token_urlsafe(24)
             # Workers share the same state directory. Only an opaque id reaches the client.
             directory = self.cards_path.parent / "wb_merge_previews"
@@ -974,10 +1045,28 @@ class Nomenclature:
             if request.get("cabinet_id") == cabinet_id and request.get("status") == "unknown" and set(nm_ids) & set(request.get("nm_ids", [])):
                 raise MergeUnknownError("Этот запрос уже отправлен WB; статус неизвестен. Проверьте карточки в WB перед новой операцией")
 
-    def _post_move(self, client, cabinet_id, token, nm_ids, target_imt, source_imt=None):
+    @staticmethod
+    def _move_signature(cabinet_id, nm_ids, target_imt, source_imt=None):
+        operation = "detach" if target_imt is None else "join"
+        return hashlib.sha256(json.dumps([operation, cabinet_id, target_imt, source_imt, sorted(nm_ids)]).encode()).hexdigest()
+
+    def _confirm_batch_move(self, cabinet, operation):
+        """Keep the durable intent unknown until a read confirms the exact effect."""
+        ledger = self._move_ledger()
+        signature = self._move_signature(cabinet, operation["nm_ids"], operation.get("target_imt"),
+                                         operation.get("source_imt"))
+        if signature not in ledger:
+            raise MergeUnknownError("Подтверждённое действие отсутствует в журнале; дальнейшие операции остановлены")
+        ledger[signature]["status"] = "success"
+        try:
+            self._save_move_ledger(ledger)
+        except NomenclatureError as exc:
+            raise MergeUnknownError("WB изменил карточки, но подтверждение не записано в журнал; дальнейшие операции остановлены") from exc
+
+    def _post_move(self, client, cabinet_id, token, nm_ids, target_imt, source_imt=None, verify=False):
         ledger = self._move_ledger()
         operation = "detach" if target_imt is None else "join"
-        signature = hashlib.sha256(json.dumps([operation, cabinet_id, target_imt, source_imt, sorted(nm_ids)]).encode()).hexdigest()
+        signature = self._move_signature(cabinet_id, nm_ids, target_imt, source_imt)
         self._check_unknown_moves(cabinet_id, nm_ids)
         if signature in ledger:
             raise NomenclatureError("Этот запрос уже отправлен WB. Обновите карточки перед новой операцией")
@@ -1007,7 +1096,14 @@ class Nomenclature:
                 raise NomenclatureError("Токен кабинета не разрешает изменение карточек (Контент API)")
             if response.status_code == 429:
                 raise NomenclatureError("WB ограничил частоту запросов. Повторите позднее")
-            raise NomenclatureError(f"WB отклонил склейку (HTTP {response.status_code}); проверьте ограничения карточек")
+            action = "отделение" if target_imt is None else "склейку"
+            # Include only our own operation identifiers, never WB's arbitrary response
+            # body (it may echo Authorization or other sensitive request information).
+            raise MergeRejectedError(f"WB отклонил {action} nmID {', '.join(map(str, nm_ids))} "
+                                     f"(HTTP {response.status_code}); проверьте ограничения карточек",
+                                     response.status_code)
+        if verify:
+            return "WB принял запрос; ожидается подтверждение фактического состава"
         ledger[signature]["status"] = "success"
         try:
             self._save_move_ledger(ledger)
@@ -1015,6 +1111,19 @@ class Nomenclature:
             # Durable intent remains unknown; do not proceed to a dependent join.
             raise MergeUnknownError("WB принял запрос, но запись результата в журнал не удалась; дальнейшие операции остановлены, проверьте карточки") from exc
         return "WB принял запрос; обновление imtID может занять время"
+
+    def _wait_merge_snapshot(self, client, account, ready, attempts=4):
+        """Bounded read-only polling; move requests are never retried here."""
+        latest = None
+        for attempt in range(attempts):
+            time.sleep(min(0.7 * 2 ** attempt, 5.6))
+            try:
+                latest = self._fetch_cards(client, *account)
+            except (NomenclatureError, httpx.HTTPError, ValueError):
+                continue
+            if ready(self._merge_index(latest)):
+                return latest
+        return latest
 
     def merge_batch(self, preview_id, extra_tokens=None, audit=None) -> dict:
         if not isinstance(preview_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{32}", preview_id):
@@ -1028,7 +1137,6 @@ class Nomenclature:
                 path = self.cards_path.parent / "wb_merge_previews" / (preview_id + ".json")
                 try:
                     preview = json.loads(path.read_text(encoding="utf-8"))
-                    path.unlink()  # Claim once while the shared OS lock is held.
                 except (OSError, ValueError):
                     preview = None
                 if not preview or time.time() >= preview["expires_at"]:
@@ -1036,7 +1144,8 @@ class Nomenclature:
                 groups = preview["groups"]
                 cached = self._merge_index(self.cards().get("cards", []))
                 accounts = {a[0]: a for a in self._card_accounts(extra_tokens)}
-                fresh, indexes, failures, results, detached, touched = {}, {}, {}, [], {}, defaultdict(set)
+                fresh, indexes, failures, results, plans, unavailable = {}, {}, {}, [], [], set()
+                touched, detach_ops, blocked = defaultdict(set), {}, {}
 
                 def emit(event, cabinet, details, required=False):
                     if not audit:
@@ -1049,20 +1158,86 @@ class Nomenclature:
                             raise NomenclatureError("Не удалось записать аудит; операция не отправлена WB") from exc
                         return False
 
+                def failed(result, exc):
+                    result.update(status="unknown" if isinstance(exc, MergeUnknownError) else "error", error=str(exc))
+
+                def card_at(index, cabinet, nm, subject):
+                    matches = index.get(nm, [])
+                    if len(matches) != 1:
+                        return None
+                    card = matches[0]
+                    if (card.get("cabinet_id") != cabinet or card.get("subject_id") != subject
+                            or type(card.get("imt_id")) is not int or card["imt_id"] <= 0):
+                        return None
+                    return card
+
+                def exact(group, index, target=None):
+                    cabinet, subject = group["cabinet_id"], group["subject_id"]
+                    cards = [card_at(index, cabinet, nm, subject) for nm in group["nm_ids"]]
+                    if any(c is None for c in cards):
+                        return False
+                    imt = cards[0]["imt_id"]
+                    if target is not None and imt != target:
+                        return False
+                    peers = [c["nm"] for values in index.values() for c in values
+                             if c.get("cabinet_id") == cabinet and c.get("imt_id") == imt]
+                    return (all(c["imt_id"] == imt for c in cards) and len(peers) == len(group["nm_ids"])
+                            and set(peers) == set(group["nm_ids"]))
+
+                def singleton_at(cabinet, nm, subject, index):
+                    card = card_at(index, cabinet, nm, subject)
+                    return bool(card and sum(
+                        c.get("cabinet_id") == cabinet and c.get("imt_id") == card["imt_id"]
+                        for values in index.values() for c in values) == 1)
+
+                def detached_ok(cabinet, nm, op, index):
+                    if not singleton_at(cabinet, nm, op["subject_id"], index):
+                        return False
+                    imt = index[nm][0]["imt_id"]
+                    if op.get("retained"):
+                        return imt == op["source_imt"]
+                    return op.get("already_single") or imt != op["source_imt"]
+
+                def record_operation(cabinet, operation):
+                    if not emit("wb_cards_" + operation["operation"] + "_" + operation["status"], cabinet, operation):
+                        operation["warning"] = "Результат операции не записан в аудит; проверьте журнал"
+
+                def save_success(group, result):
+                    self._update_merge_labels(group["cabinet_id"], group["nm_ids"], group["number"])
+                    result["status"] = "success"
+                    result.setdefault("warning", "Состав подтверждён карточками WB; номер сохранён")
+
                 with httpx.Client(timeout=30) as client:
-                    # One complete preflight snapshot per involved cabinet, not one per group.
+                    # Validate every group before the first side effect. Snapshots are
+                    # immutable throughout the global detach phase.
                     for cabinet in dict.fromkeys(g.get("cabinet_id") for g in groups if g["valid"]):
                         try:
                             if cabinet not in accounts:
                                 raise NomenclatureError("Кабинет не найден или не имеет токена Контент API")
                             time.sleep(0.7)
-                            fresh[cabinet] = self._fetch_cards(client, *accounts[cabinet])
+                            fresh[cabinet] = self._fetch_cards_preflight(client, accounts[cabinet])
                             indexes[cabinet] = self._merge_index(fresh[cabinet])
+                        except CardsPreflightUnavailableError as exc:
+                            failures[cabinet] = str(exc)
+                            unavailable.add(cabinet)
                         except (NomenclatureError, httpx.HTTPError, ValueError) as exc:
                             failures[cabinet] = str(exc) if isinstance(exc, NomenclatureError) else "Не удалось загрузить свежие карточки WB"
+                    # The OS lock serializes confirmations while reads are in flight.
+                    # Keep an untouched preview only when EVERY eligible cabinet failed
+                    # transient reads. Any validation/mutation path claims it exactly once.
+                    valid_cabinets = {g.get("cabinet_id") for g in groups if g["valid"]}
+                    keep_preview = bool(valid_cabinets) and valid_cabinets.issubset(unavailable)
+                    if time.time() >= preview["expires_at"]:
+                        raise NomenclatureError("Предварительный просмотр устарел; загрузите Excel заново")
+                    if not keep_preview:
+                        try:
+                            path.unlink()
+                        except OSError as exc:
+                            raise NomenclatureError("Не удалось подтвердить однократное выполнение; загрузите Excel заново") from exc
                     for group in groups:
                         result = {k: group.get(k) for k in ("number", "kind", "cabinet_id", "nm_ids", "target_imt", "exits", "no_api")}
-                        result.update(status="error", operations=[])
+                        result.update(status="pending", operations=[])
+                        results.append(result)
                         try:
                             if not group["valid"]:
                                 raise NomenclatureError(group["error"])
@@ -1080,70 +1255,171 @@ class Nomenclature:
                                     raise NomenclatureError("Кабинет, предмет, imtID или состав склейки изменились; загрузите Excel заново")
                             self._check_unknown_moves(cabinet, group["nm_ids"] + group["exits"])
                             emit("wb_cards_merge_submitted", cabinet, result, required=True)
-                            for nm in group["exits"]:
-                                if (cabinet, nm) in detached:
-                                    result["operations"].append(dict(detached[(cabinet, nm)], reused=True))
-                                    continue
-                                operation = {"operation": "detach", "nm_ids": [nm], "status": "error"}
-                                result["operations"].append(operation)
-                                emit("wb_cards_detach_submitted", cabinet, operation, required=True)
-                                source_imt = indexes[cabinet][nm][0]["imt_id"]
-                                touched[cabinet].add(nm)
-                                try:
-                                    operation["warning"] = self._post_move(client, cabinet, accounts[cabinet][2], [nm], None, source_imt)
-                                    operation["status"] = "success"
-                                    detached[(cabinet, nm)] = dict(operation)
-                                    self._update_merge_labels(cabinet, [nm])
-                                except MergeUnknownError as exc:
-                                    operation.update(status="unknown", error=str(exc))
-                                    raise
-                                except NomenclatureError as exc:
-                                    operation["error"] = str(exc)
-                                    raise
-                                finally:
-                                    if not emit("wb_cards_detach_" + operation["status"], cabinet, operation):
-                                        result["warning"] = "Результат отделения не записан в аудит; проверьте журнал"
-                            if group.get("join_needed"):
-                                operation = {"operation": "join", "nm_ids": group["nm_ids"],
-                                             "target_imt": group["target_imt"], "status": "error"}
-                                result["operations"].append(operation)
-                                emit("wb_cards_join_submitted", cabinet, operation, required=True)
-                                touched[cabinet].update(group["nm_ids"])
-                                try:
-                                    operation["warning"] = self._post_move(client, cabinet, accounts[cabinet][2], group["nm_ids"], group["target_imt"])
-                                    operation["status"] = "success"
-                                except MergeUnknownError as exc:
-                                    operation.update(status="unknown", error=str(exc))
-                                    raise
-                                except NomenclatureError as exc:
-                                    operation["error"] = str(exc)
-                                    raise
-                                finally:
-                                    if not emit("wb_cards_join_" + operation["status"], cabinet, operation):
-                                        result["warning"] = "Результат склейки не записан в аудит; проверьте журнал"
-                            self._update_merge_labels(cabinet, group["nm_ids"], group["number"])
-                            result["status"] = "success"
-                            result.setdefault("warning", "API-действий не требуется; номер сохранён" if group["no_api"] else
-                                              "WB принял операции; фактический состав проверяйте по обновлённым карточкам")
-                        except MergeUnknownError as exc:
-                            result.update(status="unknown", error=str(exc))
+                            plans.append((group, result))
                         except NomenclatureError as exc:
-                            result["error"] = str(exc)
-                        if not emit("wb_cards_merge_" + result["status"], result.get("cabinet_id") or "", result):
-                            result["warning"] = "Результат группы не записан в аудит; проверьте журнал и карточки WB"
-                        results.append(result)
-                    # An accepted request is not evidence that WB has applied it. Read again.
-                    for cabinet in touched:
+                            failed(result, exc)
+                    # Union all requested exits. A card used as a target by another
+                    # Excel group is detached exactly once, before ANY join.
+                    for group, result in plans:
+                        cabinet = group["cabinet_id"]
+                        for nm in group["exits"]:
+                            key = (cabinet, nm)
+                            if key not in detach_ops:
+                                source = indexes[cabinet][nm][0]
+                                detach_ops[key] = {"operation": "detach", "nm_ids": [nm], "status": "pending",
+                                                   "source_imt": source["imt_id"], "subject_id": source["subject_id"]}
+                    sources = defaultdict(list)
+                    for (cabinet, nm), operation in detach_ops.items():
+                        sources[(cabinet, operation["source_imt"])].append(nm)
+                    for (cabinet, imt), nm_ids in sources.items():
+                        members = {c["nm"] for values in indexes[cabinet].values() for c in values
+                                   if c.get("cabinet_id") == cabinet and c.get("imt_id") == imt}
+                        if set(nm_ids) == members:
+                            # N-1 exits leave the final card singleton with the OLD imtID.
+                            # It still needs a fresh singleton read before any joins.
+                            detach_ops[(cabinet, nm_ids[-1])].update(retained=True, no_api=True)
+                    for group, result in plans:
+                        for (cabinet, nm), operation in detach_ops.items():
+                            if cabinet == group["cabinet_id"] and nm in group["nm_ids"] + group["exits"]:
+                                result["operations"].append(operation)
+                                result["no_api"] = False
+                    for (cabinet, nm), operation in detach_ops.items():
+                        if cabinet in blocked:
+                            operation.update(status="skipped", error="Отделение не отправлено после ошибки предыдущего действия")
+                            record_operation(cabinet, operation)
+                            continue
+                        if operation.get("retained"):
+                            emit("wb_cards_detach_retained", cabinet, operation)
+                            continue
                         try:
-                            time.sleep(0.7)
-                            fresh[cabinet] = self._fetch_cards(client, *accounts[cabinet])
-                        except (NomenclatureError, httpx.HTTPError, ValueError):
+                            emit("wb_cards_detach_submitted", cabinet, operation, required=True)
+                            touched[cabinet].add(nm)
+                            self._post_move(client, cabinet, accounts[cabinet][2], [nm], None,
+                                            operation["source_imt"], verify=True)
+                            operation["accepted"] = True
+                            emit("wb_cards_detach_accepted", cabinet, operation)
+                        except MergeRejectedError as exc:
+                            # A concurrent WB change may already have made this card
+                            # single. A 400 alone is NEVER acceptance or proof of that.
+                            snapshot = None
+                            if exc.status_code == 400:
+                                snapshot = self._wait_merge_snapshot(client, accounts[cabinet], lambda index:
+                                    singleton_at(cabinet, nm, operation["subject_id"], index))
+                            if snapshot is not None:
+                                fresh[cabinet] = snapshot
+                                indexes[cabinet] = self._merge_index(snapshot)
+                            if snapshot is not None and singleton_at(cabinet, nm, operation["subject_id"], indexes[cabinet]):
+                                operation.update(already_single=True,
+                                                 warning="WB отклонил отделение (HTTP 400), но свежие карточки подтверждают одиночный товар")
+                            else:
+                                failed(operation, exc)
+                                blocked[cabinet] = exc
+                                record_operation(cabinet, operation)
+                        except NomenclatureError as exc:
+                            failed(operation, exc)
+                            blocked[cabinet] = exc
+                            record_operation(cabinet, operation)
+                    # Check accepted exits AND the retained final source card together.
+                    # Only the retained card is expected to keep its original imtID.
+                    for cabinet in dict.fromkeys(c for c, _ in detach_ops):
+                        accepted = [(nm, op) for (c, nm), op in detach_ops.items() if c == cabinet and op["status"] == "pending"
+                                    and (op.get("accepted") or op.get("retained") or op.get("already_single"))]
+                        snapshot = self._wait_merge_snapshot(client, accounts[cabinet], lambda index: all(
+                            detached_ok(cabinet, nm, op, index) for nm, op in accepted))
+                        if snapshot is not None:
+                            fresh[cabinet] = snapshot
+                            indexes[cabinet] = self._merge_index(snapshot)
+                        else:
                             for card in fresh[cabinet]:
                                 if card.get("nm") in touched[cabinet]:
-                                    card["imt_id"] = None  # Do not publish the stale pre-move group as current.
-                            for result in results:
-                                if result.get("cabinet_id") == cabinet:
-                                    result["warning"] = "Операции обработаны, но обновление карточек не удалось; фактический состав неизвестен, обновите WB позднее"
+                                    card["imt_id"] = None
+                        for nm, operation in accepted:
+                            try:
+                                if snapshot is None or not detached_ok(cabinet, nm, operation, indexes[cabinet]):
+                                    raise MergeUnknownError("WB принял отделение, но новый одиночный imtID не подтверждён; склейки кабинета не отправлены")
+                                if operation.get("accepted"):
+                                    self._confirm_batch_move(cabinet, operation)
+                                operation["status"] = "success"
+                                self._update_merge_labels(cabinet, [nm])
+                            except NomenclatureError as exc:
+                                failed(operation, exc)
+                                blocked[cabinet] = exc
+                            record_operation(cabinet, operation)
+                    # Detach failures block every join in that cabinet. Other cabinets
+                    # are independent; join errors only block intersecting cards via ledger.
+                    for group, result in plans:
+                        cabinet = group["cabinet_id"]
+                        try:
+                            if cabinet in blocked:
+                                raise blocked[cabinet]
+                            index = indexes[cabinet]
+                            cards = [card_at(index, cabinet, nm, group["subject_id"]) for nm in group["nm_ids"]]
+                            if any(c is None for c in cards):
+                                raise NomenclatureError("Кабинет, предмет или карточки изменились после отделения; склейка не отправлена")
+                            original = {row[0]: row[2] for row in group["baseline"]["actual_members"]}
+                            for card in cards:
+                                if (cabinet, card["nm"]) not in detach_ops and card["imt_id"] != original[card["nm"]]:
+                                    raise NomenclatureError("imtID изменился вне запланированных отделений; склейка не отправлена")
+                            target = cards[0]["imt_id"]
+                            peers = {c["nm"] for values in index.values() for c in values
+                                     if c.get("cabinet_id") == cabinet and c.get("imt_id") == target}
+                            if not peers.issubset(set(group["nm_ids"])):
+                                raise MergeUnknownError("После отделения у цели остались лишние карточки; склейка не отправлена")
+                            result["target_imt"] = target
+                            self._check_unknown_moves(cabinet, group["nm_ids"])
+                            if exact(group, index):
+                                save_success(group, result)
+                                continue
+                            if group.get("kind") == "single":
+                                raise MergeUnknownError("Одиночный состав карточки не подтверждён WB")
+                            operation = {"operation": "join", "nm_ids": group["nm_ids"],
+                                         "target_imt": target, "status": "pending"}
+                            result["operations"].append(operation)
+                            result["no_api"] = False
+                            try:
+                                emit("wb_cards_join_submitted", cabinet, operation, required=True)
+                                touched[cabinet].update(group["nm_ids"])
+                                self._post_move(client, cabinet, accounts[cabinet][2], group["nm_ids"], target, verify=True)
+                                operation["accepted"] = True
+                                emit("wb_cards_join_accepted", cabinet, operation)
+                            except NomenclatureError as exc:
+                                failed(operation, exc)
+                                record_operation(cabinet, operation)
+                                raise
+                        except NomenclatureError as exc:
+                            failed(result, exc)
+                    # Verify joins in shared bounded polls; persist labels only for exact
+                    # groups actually observed. Unconfirmed intents stay unknown on disk.
+                    join_cabinets = dict.fromkeys(g["cabinet_id"] for g, r in plans
+                                                 if any(op["operation"] == "join" for op in r["operations"]))
+                    for cabinet in join_cabinets:
+                        pending = [(g, r) for g, r in plans if g["cabinet_id"] == cabinet and r["status"] == "pending"]
+                        snapshot = self._wait_merge_snapshot(client, accounts[cabinet], lambda index: all(
+                            exact(g, index, r["target_imt"]) for g, r in pending))
+                        if snapshot is not None:
+                            fresh[cabinet] = snapshot
+                            indexes[cabinet] = self._merge_index(snapshot)
+                        else:
+                            for card in fresh[cabinet]:
+                                if card.get("nm") in touched[cabinet]:
+                                    card["imt_id"] = None
+                        for group, result in pending:
+                            operation = next(op for op in result["operations"] if op["operation"] == "join")
+                            try:
+                                if snapshot is None or not exact(group, indexes[cabinet], result["target_imt"]):
+                                    raise MergeUnknownError("WB принял склейку, но точный состав ещё не подтверждён; повторная отправка заблокирована")
+                                self._confirm_batch_move(cabinet, operation)
+                                operation["status"] = "success"
+                                save_success(group, result)
+                            except NomenclatureError as exc:
+                                failed(operation, exc)
+                                failed(result, exc)
+                            record_operation(cabinet, operation)
+                for result in results:
+                    if result["status"] == "pending":
+                        result.update(status="unknown", error="Фактический результат WB не подтверждён")
+                    if not emit("wb_cards_merge_" + result["status"], result.get("cabinet_id") or "", result):
+                        result["warning"] = "Результат группы не записан в аудит; проверьте журнал и карточки WB"
                 if fresh:
                     data = self.cards()
                     data["cards"] = [c for c in data.get("cards", []) if c.get("cabinet_id") not in fresh]
@@ -1155,7 +1431,8 @@ class Nomenclature:
                         for result in results:
                             result["warning"] = "Локальный кэш не записан; обновите список карточек WB"
                 return {"groups": results, "summary": {"total": len(results), **{s: sum(r["status"] == s for r in results)
-                                                                               for s in ("success", "error", "unknown")}}}
+                                                                               for s in ("success", "error", "unknown")}},
+                        **({"retryable": True, "preview_id": preview_id} if keep_preview else {})}
         finally:
             if file_lock:
                 file_lock.close()

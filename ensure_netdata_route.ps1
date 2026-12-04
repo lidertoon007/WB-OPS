@@ -4,11 +4,11 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $targetPrefix = '185.149.145.12/32'
-$vpnAliasPattern = 'happ-tun'
+$vpnAliasPattern = 'happ-*'
 
 try {
     $vpnDefault = Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' |
-        Where-Object InterfaceAlias -EQ $vpnAliasPattern |
+        Where-Object InterfaceAlias -Like $vpnAliasPattern |
         Select-Object -First 1
 
     if (-not $vpnDefault) {
@@ -17,7 +17,7 @@ try {
 
     $physicalDefault = Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' |
         Where-Object {
-            $_.InterfaceAlias -ne $vpnAliasPattern -and
+            $_.InterfaceAlias -notlike $vpnAliasPattern -and
             $_.NextHop -ne '0.0.0.0'
         } |
         Sort-Object RouteMetric |
@@ -60,6 +60,6 @@ try {
     exit 0
 }
 catch {
-    Write-Error "Failed to prepare Netdata route: $($_.Exception.Message)"
+    Write-Error "Failed to prepare WB OPS route: $($_.Exception.Message)"
     exit 1
 }

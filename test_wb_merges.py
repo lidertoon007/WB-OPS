@@ -33,26 +33,60 @@ class WBMergeTests(unittest.TestCase):
         self.list_calls = 0
         self.error = None
         self.post_refresh_error = False
+        self.detach_lag = self.join_lag = 0
+        self.pending_moves = []
+        self.events = []
+        self.before_move = None
+        self.reject_single_detach = False
+        self.card_responses = []
+        self.fetch_cursors = []
+
+        def apply_move(body):
+            for card in self.remote:
+                if card["nmID"] in body["nmIDs"]:
+                    card["imtID"] = body.get("targetIMT", 100000 + card["nmID"])
 
         def handler(req):
             self.assertEqual(req.headers["Authorization"], "test-token")
             if str(req.url) == CARDS_URL:
                 self.list_calls += 1
+                self.events.append(("fetch", self.list_calls))
+                self.fetch_cursors.append(json.loads(req.content)["settings"]["cursor"])
+                if self.card_responses:
+                    action = self.card_responses.pop(0)
+                    if isinstance(action, Exception):
+                        raise action
+                    return action(req) if callable(action) else action
                 if self.post_refresh_error and self.moves:
                     return httpx.Response(503)
+                for pending in self.pending_moves[:]:
+                    if pending["reads"] > 0:
+                        pending["reads"] -= 1
+                    else:
+                        apply_move(pending["body"])
+                        self.pending_moves.remove(pending)
                 return httpx.Response(200, json={"cards": self.remote, "cursor": {"total": len(self.remote)}})
             self.assertEqual(str(req.url), MOVE_CARDS_URL)
             body = json.loads(req.content)
             self.moves.append(body)
+            self.events.append(("move", body))
+            if self.before_move:
+                self.before_move(body)
+            if self.reject_single_detach and "targetIMT" not in body:
+                card = next(c for c in self.remote if c["nmID"] == body["nmIDs"][0])
+                if sum(c["imtID"] == card["imtID"] for c in self.remote) == 1:
+                    return httpx.Response(400, json={"error": True, "errorText": "card is already single; test-token"})
             operation_key = body.get("targetIMT", "detach:" + str(body["nmIDs"][0]))
             error = self.error.get(operation_key) if isinstance(self.error, dict) else self.error
             if error == "timeout":
                 raise httpx.ReadTimeout("timeout", request=req)
             if error:
                 return httpx.Response(error, json={"error": True})
-            for c in self.remote:
-                if c["nmID"] in body["nmIDs"]:
-                    c["imtID"] = body.get("targetIMT", 100000 + c["nmID"])
+            lag = self.join_lag if "targetIMT" in body else self.detach_lag
+            if lag:
+                self.pending_moves.append({"body": body, "reads": lag})
+            else:
+                apply_move(body)
             return httpx.Response(200, json={"error": False})
 
         transport = httpx.MockTransport(handler)
@@ -62,7 +96,7 @@ class WBMergeTests(unittest.TestCase):
         self.client_patch.start()
         self.addCleanup(self.client_patch.stop)
         self.sleep_patch = patch("app.services.nomenclature.time.sleep")
-        self.sleep_patch.start()
+        self.sleep_mock = self.sleep_patch.start()
         self.addCleanup(self.sleep_patch.stop)
         self.n.refresh_cards()
 
@@ -435,6 +469,233 @@ class WBMergeTests(unittest.TestCase):
             self.n.merge_batch(preview["preview_id"])
         self.assertEqual(len(self.moves), 2)
 
+    def test_preflight_connect_error_then_success_continues_same_batch(self):
+        preview = self.preview([[602, 101], [602, 102]])
+        self.card_responses = [httpx.ConnectError("test-token must never reach error/audit")]
+        before = self.list_calls
+        self.sleep_mock.reset_mock()
+        result = self.n.merge_batch(preview["preview_id"])
+        self.assertEqual(result["summary"]["success"], 1)
+        self.assertEqual(self.list_calls - before, 3)  # two preflight attempts + final verification
+        self.assertEqual(self.moves, [{"targetIMT": 11, "nmIDs": [102]}])
+        self.assertGreaterEqual(sum(call.args == (0.7,) for call in self.sleep_mock.call_args_list), 3)
+        self.assertNotIn("test-token", json.dumps(result))
+
+    def test_preflight_invalid_json_then_success_continues_same_batch(self):
+        self.card_responses = [httpx.Response(200, text="<html>temporary upstream test-token error</html>")]
+        before = self.list_calls
+        result = self.n.merge_batch(self.preview([[605, 101], [605, 102]])["preview_id"])
+        self.assertEqual(result["summary"]["success"], 1)
+        self.assertEqual(self.list_calls - before, 3)
+        self.assertEqual(len(self.moves), 1)
+        self.assertNotIn("test-token", json.dumps(result))
+
+    def test_preflight_5xx_and_429_honor_bounded_retry_after_then_succeed(self):
+        for status, header, expected_delay in ((500, "3", 3.0), (429, "2", 2.0),
+                                               (503, "999999", 10.0), (429, "invalid", 0.7)):
+            with self.subTest(status=status, header=header):
+                self.remote[1]["imtID"] = 12
+                self.n.refresh_cards()
+                self.moves.clear()
+                self.card_responses = [httpx.Response(status, headers={"Retry-After": header}, text="test-token")]
+                self.sleep_mock.reset_mock()
+                result = self.n.merge_batch(self.preview([[607, 101], [607, 102]])["preview_id"])
+                self.assertEqual(result["summary"]["success"], 1)
+                self.assertEqual(len(self.moves), 1)
+                self.assertIn(expected_delay, [call.args[0] for call in self.sleep_mock.call_args_list])
+                self.assertNotIn("test-token", json.dumps(result))
+                self.path.with_name("wb_merge_requests.json").unlink()
+
+    def test_retry_after_accepts_http_date_and_caps_or_ignores_bad_values(self):
+        with patch("app.services.nomenclature.time.time", return_value=1445412470):
+            self.assertEqual(self.n._cards_retry_after("Wed, 21 Oct 2015 07:27:55 GMT"), 5)
+            self.assertEqual(self.n._cards_retry_after("Wed, 21 Oct 2015 07:28:55 GMT"), 10)
+        for invalid in (None, "not a date", "-10", "NaN"):
+            self.assertEqual(self.n._cards_retry_after(invalid), 0)
+
+    def test_exhausted_transient_preflight_returns_cabinet_reason_and_no_moves(self):
+        failures = [(httpx.ConnectError("test-token"), "ConnectError"),
+                    (httpx.ReadTimeout("test-token"), "тайм-аут"),
+                    (httpx.Response(500), "HTTP 500"), (httpx.Response(429), "HTTP 429"),
+                    (httpx.Response(200, text="test-token"), "JSON"),
+                    (httpx.Response(200, json={"cards": "invalid"}), "JSON")]
+        for failure, expected in failures:
+            with self.subTest(expected=expected):
+                preview = self.preview([[606, 101], [606, 102]])
+                self.card_responses = [failure] * 3
+                before = self.list_calls
+                audit = Mock()
+                result = self.n.merge_batch(preview["preview_id"], audit=audit)
+                self.assertEqual(self.list_calls - before, 3)
+                self.assertEqual(result["summary"]["error"], 1)
+                group = result["groups"][0]
+                for phrase in ("Shop", "(a)", expected, "3 попытки", "повторите попытку"):
+                    self.assertIn(phrase, group["error"])
+                self.assertEqual(group["operations"], [])
+                self.assertEqual(self.moves, [])
+                self.assertFalse(self.n._move_ledger())
+                self.assertTrue(result["retryable"])
+                self.assertEqual(result["preview_id"], preview["preview_id"])
+                self.assertNotIn("test-token", json.dumps(result))
+                self.assertNotIn("test-token", str(audit.call_args_list))
+
+    def test_clean_transient_preflight_retains_preview_for_another_worker_to_confirm_once(self):
+        preview = self.preview([[601, 101], [601, 102]])
+        path = self.path.parent / "wb_merge_previews" / (preview["preview_id"] + ".json")
+        original = path.read_bytes()
+        self.card_responses = [httpx.ConnectError("offline")] * 3
+        result = self.n.merge_batch(preview["preview_id"])
+        self.assertTrue(result["retryable"])
+        self.assertEqual(path.read_bytes(), original)
+        self.assertFalse(self.moves)
+        worker = Nomenclature(lambda: Path(self.temp.name), cabinets=lambda: self.cabinets, cards_path=self.path)
+        result = worker.merge_batch(preview["preview_id"])
+        self.assertEqual(result["summary"]["success"], 1)
+        self.assertFalse(path.exists())
+        self.assertNotIn("retryable", result)
+        with self.assertRaises(NomenclatureError):
+            self.n.merge_batch(preview["preview_id"])
+        self.assertEqual(len(self.moves), 1)
+
+    def test_preflight_auth_semantic_or_other_4xx_errors_do_not_retry_or_offer_confirmation(self):
+        failures = [(httpx.Response(401), "HTTP 401"), (httpx.Response(403), "HTTP 403"),
+                    (httpx.Response(400), "HTTP 400"),
+                    (httpx.Response(200, json={"error": True}), "WB не смог загрузить")]
+        for failure, reason in failures:
+            with self.subTest(reason=reason):
+                self.card_responses = [failure]
+                before = self.list_calls
+                result = self.n.merge_batch(self.preview([[610, 101], [610, 102]])["preview_id"])
+                self.assertEqual(self.list_calls - before, 1)
+                self.assertEqual(result["summary"]["error"], 1)
+                self.assertIn(reason, result["groups"][0]["error"])
+                self.assertNotIn("retryable", result)
+                self.assertFalse(self.moves)
+
+    def test_partial_pagination_failure_restarts_from_first_page_without_mixing_attempts(self):
+        old_page = [dict(nmID=nm, imtID=nm + 10, subjectID=9) for nm in range(1000, 1100)]
+        new_page = [dict(nmID=nm, imtID=nm + 10, subjectID=9) for nm in range(2000, 2100)]
+        first_cursor = {"updatedAt": "old", "nmID": 1099, "total": 100}
+        second_cursor = {"updatedAt": "new", "nmID": 2099, "total": 100}
+        self.card_responses = [httpx.Response(200, json={"cards": old_page, "cursor": first_cursor}),
+                               httpx.ConnectError("test-token"),
+                               httpx.Response(200, json={"cards": new_page, "cursor": second_cursor}),
+                               httpx.Response(200, json={"cards": [dict(nmID=2100, imtID=2110, subjectID=9)], "cursor": {"total": 1}})]
+        before = self.list_calls
+        cache_before = self.path.read_bytes()
+        with httpx.Client(timeout=30) as client:
+            cards = self.n._fetch_cards_preflight(client, ("a", "Shop", "test-token"))
+        self.assertEqual(self.list_calls - before, 4)
+        self.assertEqual([c["nm"] for c in cards], list(range(2000, 2101)))
+        self.assertEqual(self.fetch_cursors[-4:], [{"limit": 100}, {"limit": 100, "updatedAt": "old", "nmID": 1099},
+                                                 {"limit": 100}, {"limit": 100, "updatedAt": "new", "nmID": 2099}])
+        self.assertEqual(self.path.read_bytes(), cache_before)
+        self.assertFalse(self.moves)
+
+    def test_nine_groups_share_one_preflight_retry_sequence_and_same_failure_cause(self):
+        self.remote[:] = [dict(nmID=nm, imtID=nm + 100, subjectID=9) for nm in range(1000, 1018)]
+        self.n.refresh_cards()
+        rows = [[str(602 + pair), nm] for pair in range(9) for nm in (1000 + pair * 2, 1001 + pair * 2)]
+        self.card_responses = [httpx.ConnectError("offline")] * 3
+        before = self.list_calls
+        preview = self.preview(rows)
+        failed = self.n.merge_batch(preview["preview_id"])
+        self.assertEqual(self.list_calls - before, 3)
+        self.assertEqual(failed["summary"]["error"], 9)
+        self.assertEqual(len({g["error"] for g in failed["groups"]}), 1)
+        self.assertTrue(all(g["operations"] == [] for g in failed["groups"]))
+        self.assertFalse(self.moves)
+        self.card_responses = [httpx.ConnectError("offline"), httpx.Response(200, text="invalid json")]
+        before = self.list_calls
+        result = self.n.merge_batch(preview["preview_id"])
+        self.assertEqual(result["summary"]["success"], 9)
+        self.assertEqual(self.list_calls - before, 4)  # 3 shared attempts, 1 shared post-join read
+        self.assertEqual(len(self.moves), 9)
+
+    def test_second_batch_after_many_moves_retries_transient_preflight_and_succeeds(self):
+        self.remote[:] = [dict(nmID=nm, imtID=nm + 100, subjectID=9) for nm in range(1000, 1032)]
+        self.n.refresh_cards()
+        first = [[str(501 + pair), nm] for pair in range(9) for nm in (1000 + pair * 2, 1001 + pair * 2)]
+        self.assertEqual(self.n.merge_batch(self.preview(first)["preview_id"])["summary"]["success"], 9)
+        self.assertEqual(len(self.moves), 9)
+        second = [[str(602 + pair), nm] for pair in range(7) for nm in (1018 + pair * 2, 1019 + pair * 2)]
+        self.card_responses = [httpx.Response(429, headers={"Retry-After": "1"})]
+        before = self.list_calls
+        result = self.n.merge_batch(self.preview(second)["preview_id"])
+        self.assertEqual(result["summary"]["success"], 7)
+        self.assertEqual(self.list_calls - before, 3)
+        self.assertEqual(len(self.moves), 16)
+
+    def test_http_transient_failure_preserves_same_preview_for_safe_reconfirmation(self):
+        from app import main
+
+        with patch.object(main, "nomenclature", self.n), patch.object(main.draft_store, "audit"), \
+                patch.object(main, "_opiu_wb_tokens", return_value=[]):
+            client = TestClient(main.app)
+            preview = client.post("/api/nomenclature/wb-merges/preview", files={
+                "file": ("groups.xlsx", self.workbook([[602, 101], [602, 102]]))}).json()
+            body = {"confirmed": True, "preview_id": preview["preview_id"]}
+            self.card_responses = [httpx.ReadTimeout("test-token")] * 3
+            failed = client.post("/api/nomenclature/wb-merges/batch", json=body)
+            self.assertEqual(failed.status_code, 200)
+            self.assertTrue(failed.json()["retryable"])
+            self.assertEqual(failed.json()["preview_id"], preview["preview_id"])
+            self.assertFalse(self.moves)
+            success = client.post("/api/nomenclature/wb-merges/batch", json=body)
+            self.assertEqual(success.status_code, 200)
+            self.assertEqual(success.json()["summary"]["success"], 1)
+            self.assertEqual(client.post("/api/nomenclature/wb-merges/batch", json=body).status_code, 400)
+            self.assertEqual(len(self.moves), 1)
+
+    def test_successful_preflight_retry_still_rejects_stale_subject(self):
+        preview = self.preview([[602, 101], [602, 102]])
+        self.remote[1]["subjectID"] = 999
+        self.card_responses = [httpx.ConnectError("offline")]
+        result = self.n.merge_batch(preview["preview_id"])
+        self.assertEqual(result["summary"]["error"], 1)
+        self.assertIn("одного предмета", result["groups"][0]["error"])
+        self.assertNotIn("retryable", result)
+        self.assertFalse(self.moves)
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js is required for the browser-state regression")
+    def test_ui_can_reconfirm_same_preview_after_clean_preflight_failure(self):
+        script = r"""
+const fs=require('fs'),vm=require('vm'),assert=require('assert');
+function element(){return{style:{},innerHTML:'',textContent:'',classList:{toggle(){}},setAttribute(){},querySelectorAll(){return[];},querySelector(){if(!this.child)this.child={};return this.child;}};}
+const nodes=new Map();const root={...element(),querySelector(s){if(!nodes.has(s))nodes.set(s,element());return nodes.get(s);}};
+let batches=0;
+const cards=[101,102].map(nm=>({nm,cabinet_id:'a',cabinet:'Shop',subject_id:9,subject:'Корм',title:'Для кошек',pet_kind:'Кошки',imt_id:nm,merge_size:1,is_single:true,merge_label:''}));
+const response=data=>({ok:true,status:200,json:async()=>data});
+async function fetchMock(url,options){
+ if(url.endsWith('/preview'))return response({preview_id:'reusable',valid_count:1,invalid_count:0,groups:[{number:'602',valid:true,nm_ids:[101,102],desired_members:[101,102],exits:[]}]});
+ if(url.endsWith('/batch')){
+  assert.strictEqual(JSON.parse(options.body).preview_id,'reusable');batches++;
+  if(batches===1)return response({retryable:true,preview_id:'reusable',summary:{success:0,error:1,unknown:0,total:1},groups:[{number:'602',cabinet_id:'a',nm_ids:[101,102],status:'error',operations:[],error:'Временный сбой загрузки WB'}]});
+  cards.forEach(c=>c.merge_label='602');
+  return response({summary:{success:1,error:0,unknown:0,total:1},groups:[{number:'602',cabinet_id:'a',nm_ids:[101,102],status:'success',operations:[]}]});
+ }
+ return response({cards});
+}
+const context={window:{},localStorage:{getItem(){return null;}},document:{createElement:element,head:{append(){},appendChild(){}}},fetch:fetchMock,FormData:class{append(){}},setTimeout,clearTimeout};
+vm.createContext(context);vm.runInContext(fs.readFileSync('app/static/products.js','utf8'),context);
+const tick=()=>new Promise(resolve=>setImmediate(resolve));
+(async()=>{
+ context.window.WBOPSMerges.render(root);await tick();
+ root.onchange({target:{matches(){return true;},files:[{name:'groups.xlsx'}]}});await tick();
+ await root.querySelector('[data-merge-preview]').querySelector('[data-merge-batch]').onclick();
+ assert.strictEqual(batches,1);
+ assert(root.querySelector('[data-merge-message]').textContent.includes('повторить подтверждение'));
+ await root.querySelector('[data-merge-preview]').querySelector('[data-merge-batch]').onclick();
+ assert.strictEqual(batches,2);
+ assert(root.querySelector('tbody').innerHTML.includes('<td>602</td>'));
+ await root.querySelector('[data-merge-preview]').querySelector('[data-merge-batch]').onclick();
+ assert.strictEqual(batches,2,'a successful confirmation must still be one-shot');
+})().catch(error=>{console.error(error);process.exitCode=1;});
+"""
+        result = subprocess.run([shutil.which("node"), "-"], input=script, text=True, encoding="utf-8",
+                                capture_output=True, cwd=Path(__file__).parent, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_preview_can_be_confirmed_by_another_worker_once(self):
         preview = self.preview([[1, 101], [1, 102]])
         other = Nomenclature(lambda: Path(self.temp.name), cabinets=lambda: self.cabinets, cards_path=self.path)
@@ -751,19 +1012,296 @@ class WBMergeTests(unittest.TestCase):
         self.existing_group(3)
         self.post_refresh_error = True
         result = self.n.merge_batch(self.preview([["new", 101], ["new", 102]])["preview_id"])
-        self.assertEqual(result["summary"]["success"], 1)
-        self.assertIn("не удалось", result["groups"][0]["warning"])
+        self.assertEqual(result["summary"]["unknown"], 1)
+        self.assertIn("не подтверждён", result["groups"][0]["error"])
+        self.assertFalse(self.n._merge_labels())
         card = next(c for c in self.n.cards()["cards"] if c["nm"] == 103)
         self.assertIsNone(card["imt_id"])
         self.assertIsNone(card["is_single"])
 
-    def test_group_target_that_needs_detach_is_rejected_before_sending(self):
+    def test_interdependent_groups_split_shared_imt_and_use_refreshed_targets(self):
         self.existing_group(4)
-        preview = self.preview([["one", 101], ["one", 102], ["two", 103], ["two", 104]])
-        invalid = [g for g in preview["groups"] if not g["valid"]]
-        self.assertTrue(invalid)
-        self.assertIn("сначала отделите", invalid[0]["error"])
-        self.assertFalse(self.moves)
+        preview = self.preview([[301, 101], [301, 102], [302, 103], [302, 104]])
+        self.assertEqual((preview["valid_count"], preview["invalid_count"]), (2, 0))
+        self.assertTrue(all(g["join_needed"] and not g["no_api"] for g in preview["groups"]))
+        self.assertIn(103, preview["groups"][0]["exits"])
+        before = self.list_calls
+        result = self.n.merge_batch(preview["preview_id"])
+        self.assertEqual(result["summary"]["success"], 2)
+        self.assertEqual(self.moves, [{"nmIDs": [103]}, {"nmIDs": [104]}, {"nmIDs": [101]},
+                                      {"targetIMT": 100101, "nmIDs": [102]},
+                                      {"targetIMT": 100103, "nmIDs": [104]}])
+        self.assertEqual(self.list_calls - before, 3)  # preflight, detach read, final read
+        first_join = next(i for i, event in enumerate(self.events) if event[0] == "move" and "targetIMT" in event[1])
+        last_detach = max(i for i, event in enumerate(self.events) if event[0] == "move" and "targetIMT" not in event[1])
+        self.assertGreater(first_join, last_detach)
+        self.assertTrue(any(event[0] == "fetch" for event in self.events[last_detach + 1:first_join]))
+        self.assertEqual(self.n._merge_labels()["a"], {"101": "301", "102": "301", "103": "302", "104": "302"})
+        self.assertEqual([g["target_imt"] for g in result["groups"]], [100101, 100103])
+
+    def test_eleven_card_split_sends_ten_detaches_and_retained_card_can_be_target_or_member(self):
+        # WB rejects moveNm without targetIMT when there is only one card in imtID.
+        # Every variant retains one original imt and still completes 301/302 together.
+        for first_label, retained_target in ((301, False), (301, True), (302, False), (302, True)):
+            with self.subTest(first_label=first_label, retained_target=retained_target):
+                self.existing_group(11)
+                old_imt, retained_nm = 4073998952, 1508993379
+                for card in self.remote:
+                    card["imtID"] = old_imt
+                    if card["nmID"] == (104 if first_label == 301 else 111):
+                        card["nmID"] = retained_nm
+                group301 = [c["nmID"] for c in self.remote[:4]]
+                group302 = [c["nmID"] for c in self.remote[4:]]
+                ordered = [(301, group301), (302, group302)] if first_label == 301 else [(302, group302), (301, group301)]
+                if retained_target:
+                    members = ordered[0][1]
+                    members.insert(0, members.pop(members.index(retained_nm)))
+                rows = [[label, nm] for label, members in ordered for nm in members]
+                self.n.refresh_cards()
+                self.moves.clear()
+                self.reject_single_detach = True
+                result = self.n.merge_batch(self.preview(rows)["preview_id"])
+                self.assertEqual(result["summary"]["success"], 2)
+                detaches = [body for body in self.moves if "targetIMT" not in body]
+                joins = [body for body in self.moves if "targetIMT" in body]
+                self.assertEqual(len(detaches), 10)
+                self.assertEqual(len(joins), 2)
+                self.assertEqual(len({body["nmIDs"][0] for body in detaches}), 10)
+                self.assertFalse(any(retained_nm in body["nmIDs"] for body in detaches))
+                self.assertTrue(all("targetIMT" not in body for body in self.moves[:10]))
+                retained_op = next(op for op in result["groups"][0]["operations"] if op.get("retained"))
+                self.assertEqual(retained_op["nm_ids"], [retained_nm])
+                self.assertEqual(retained_op["status"], "success")
+                self.assertTrue(retained_op["no_api"])
+                self.assertFalse(retained_op.get("accepted"))
+                if retained_target:
+                    self.assertEqual(joins[0]["targetIMT"], old_imt)
+                    self.assertEqual(result["groups"][0]["target_imt"], old_imt)
+                else:
+                    self.assertIn(retained_nm, joins[0]["nmIDs"])
+                    self.assertNotEqual(joins[0]["targetIMT"], old_imt)
+                for group in result["groups"]:
+                    self.assertEqual({c["nmID"] for c in self.remote if c["imtID"] == group["target_imt"]}, set(group["nm_ids"]))
+                self.path.with_name("wb_merge_requests.json").unlink()
+
+    def test_already_single_400_is_recovered_only_after_fresh_singleton_reads(self):
+        self.existing_group(3)
+        self.reject_single_detach = True
+        def make_single_before_request(body):
+            if body == {"nmIDs": [103]}:
+                next(c for c in self.remote if c["nmID"] == 103)["imtID"] = 999
+        self.before_move = make_single_before_request
+        result = self.n.merge_batch(self.preview([[301, 101], [301, 102]])["preview_id"])
+        self.assertEqual(result["summary"]["success"], 1)
+        self.assertEqual(self.moves, [{"nmIDs": [103]}])
+        operation = result["groups"][0]["operations"][0]
+        self.assertTrue(operation["already_single"])
+        self.assertEqual(operation["status"], "success")
+        self.assertIn("HTTP 400", operation["warning"])
+        self.assertNotIn("test-token", json.dumps(result))
+        self.assertFalse(self.n._move_ledger())  # A rejected request is not an accepted move.
+        self.assertTrue(next(c for c in self.n.cards()["cards"] if c["nm"] == 103)["is_single"])
+
+    def test_already_single_400_recovery_proceeds_to_join_in_same_batch(self):
+        self.existing_group(3)
+        self.remote[1]["imtID"] = 22
+        self.n.refresh_cards()
+        self.reject_single_detach = True
+        self.before_move = lambda body: next(c for c in self.remote if c["nmID"] == 103).update(imtID=999) if body == {"nmIDs": [103]} else None
+        result = self.n.merge_batch(self.preview([[301, 101], [301, 102]])["preview_id"])
+        self.assertEqual(result["summary"]["success"], 1)
+        self.assertEqual(self.moves, [{"nmIDs": [103]}, {"targetIMT": 11, "nmIDs": [102]}])
+        self.assertTrue(result["groups"][0]["operations"][0]["already_single"])
+        rejected = next(i for i, event in enumerate(self.events) if event == ("move", {"nmIDs": [103]}))
+        join = next(i for i, event in enumerate(self.events) if event[0] == "move" and "targetIMT" in event[1])
+        self.assertTrue(any(event[0] == "fetch" for event in self.events[rejected + 1:join]))
+
+    def test_400_with_unconfirmed_singleton_keeps_error_and_prevents_join(self):
+        self.existing_group(4)
+        self.error = {"detach:103": 400}
+        result = self.n.merge_batch(self.preview([[301, 101], [301, 102], [302, 103], [302, 104]])["preview_id"])
+        self.assertEqual(result["summary"]["error"], 2)
+        self.assertEqual(self.moves, [{"nmIDs": [103]}])
+        message = result["groups"][0]["error"]
+        self.assertIn("отделение nmID 103", message)
+        self.assertIn("HTTP 400", message)
+        self.assertFalse(self.n._merge_labels())
+        self.assertFalse(self.n._move_ledger())
+
+    def test_400_without_successful_fresh_read_never_counts_as_singleton(self):
+        self.existing_group(3)
+        self.error = {"detach:103": 400}
+        self.post_refresh_error = True
+        result = self.n.merge_batch(self.preview([[301, 101], [301, 102]])["preview_id"])
+        self.assertEqual(result["summary"]["error"], 1)
+        self.assertEqual(self.moves, [{"nmIDs": [103]}])
+        self.assertFalse(self.n._merge_labels())
+        self.assertFalse(any(op.get("already_single") for op in result["groups"][0]["operations"]))
+
+    def test_retry_after_previous_ten_successful_detaches_and_last_400_only_sends_joins(self):
+        self.existing_group(11)
+        retained, source = 1508993379, 4073998952
+        ledger = {}
+        for card in self.remote:
+            if card["nmID"] == 104:
+                card.update(nmID=retained, imtID=source)
+            else:
+                card["imtID"] = 100000 + card["nmID"]
+                signature = self.n._move_signature("a", [card["nmID"]], None, source)
+                ledger[signature] = {"cabinet_id": "a", "nm_ids": [card["nmID"]], "target_imt": None,
+                                     "source_imt": source, "operation": "detach", "status": "success"}
+        self.n._save_move_ledger(ledger)
+        self.n.refresh_cards()
+        rows = [[301, nm] for nm in [101, 102, 103, retained]] + [[302, nm] for nm in range(105, 112)]
+        worker = Nomenclature(lambda: Path(self.temp.name), cabinets=lambda: self.cabinets, cards_path=self.path)
+        preview = worker.preview_merge_excel("repeat.xlsx", self.workbook(rows))
+        result = worker.merge_batch(preview["preview_id"])
+        self.assertEqual(result["summary"]["success"], 2)
+        self.assertEqual(self.moves, [{"targetIMT": 100101, "nmIDs": [102, 103, retained]},
+                                      {"targetIMT": 100105, "nmIDs": list(range(106, 112))}])
+        self.assertEqual(len(worker._move_ledger()), 12)
+        self.assertTrue(all(entry["status"] == "success" for entry in worker._move_ledger().values()))
+
+    def test_each_of_multiple_fully_split_source_groups_retains_one_original_imt(self):
+        self.existing_group(8)
+        for card in self.remote:
+            card["imtID"] = 11 if card["nmID"] < 105 else 22
+        self.n.refresh_cards()
+        self.reject_single_detach = True
+        rows = [[301, 101], [301, 103], [302, 102], [302, 104],
+                [303, 105], [303, 107], [304, 106], [304, 108]]
+        result = self.n.merge_batch(self.preview(rows)["preview_id"])
+        self.assertEqual(result["summary"]["success"], 4)
+        detaches = [body for body in self.moves if "targetIMT" not in body]
+        self.assertEqual(len(detaches), 6)
+        self.assertEqual(len([body for body in detaches if body["nmIDs"][0] < 105]), 3)
+        self.assertEqual(len([body for body in detaches if body["nmIDs"][0] >= 105]), 3)
+        retained = {op["nm_ids"][0]: op for group in result["groups"] for op in group["operations"] if op.get("retained")}
+        self.assertEqual(set(retained), {103, 107})
+        self.assertEqual({op["source_imt"] for op in retained.values()}, {11, 22})
+        self.assertTrue(all(op["status"] == "success" and op["no_api"] for op in retained.values()))
+        self.assertTrue(all("targetIMT" not in body for body in self.moves[:6]))
+        self.assertEqual(len(self.moves), 10)
+
+    def test_multiple_old_groups_form_new_groups_with_unique_global_detach_union(self):
+        self.existing_group(6)
+        for card in self.remote:
+            card["imtID"] = {101: 11, 102: 11, 103: 22, 104: 22, 105: 33, 106: 33}[card["nmID"]]
+        self.n.refresh_cards()
+        rows = [[301, 101], [301, 103], [301, 105], [302, 102], [302, 104], [302, 106]]
+        result = self.n.merge_batch(self.preview(rows)["preview_id"])
+        self.assertEqual(result["summary"]["success"], 2)
+        self.assertEqual(self.moves, [{"nmIDs": [102]},
+                                      {"targetIMT": 11, "nmIDs": [103, 105]},
+                                      {"targetIMT": 100102, "nmIDs": [104, 106]}])
+        for group in result["groups"]:
+            observed = {c["nmID"] for c in self.remote if c["imtID"] == group["target_imt"]}
+            self.assertEqual(observed, set(group["nm_ids"]))
+
+    def test_interdependent_detach_union_deduplicates_shared_extras(self):
+        self.existing_group(5)
+        result = self.n.merge_batch(self.preview([[301, 101], [301, 102], [302, 103], [302, 104]])["preview_id"])
+        self.assertEqual(result["summary"]["success"], 2)
+        detaches = [body["nmIDs"][0] for body in self.moves if "targetIMT" not in body]
+        self.assertEqual(len(detaches), len(set(detaches)))
+        self.assertEqual(set(detaches), set(range(101, 106)) - {102})
+        card = next(c for c in self.n.cards()["cards"] if c["nm"] == 105)
+        self.assertTrue(card["is_single"])
+        self.assertEqual(card["merge_label"], "")
+
+    def test_interdependent_partial_detach_error_or_timeout_prevents_all_cabinet_joins(self):
+        for error, status in ((400, "error"), ("timeout", "unknown")):
+            with self.subTest(error=error):
+                self.existing_group(4)
+                self.moves.clear()
+                self.error = {"detach:104": error}
+                lock = self.n._acquire_move_file_lock()
+                try:
+                    self.n._update_merge_labels("a", [101, 102, 103, 104], "old")
+                finally:
+                    lock.close()
+                result = self.n.merge_batch(self.preview([[301, 101], [301, 102], [302, 103], [302, 104]])["preview_id"])
+                self.assertEqual([g["status"] for g in result["groups"]], [status, status])
+                self.assertEqual(self.moves, [{"nmIDs": [103]}, {"nmIDs": [104]}])
+                self.assertEqual(self.n._merge_labels()["a"], {"101": "old", "102": "old", "104": "old"})
+                self.path.with_name("wb_merge_requests.json").unlink()
+
+    def test_eventual_detach_and_join_consistency_waits_without_resending_moves(self):
+        self.existing_group(4)
+        self.detach_lag, self.join_lag = 2, 2
+        before = self.list_calls
+        result = self.n.merge_batch(self.preview([[301, 101], [301, 102], [302, 103], [302, 104]])["preview_id"])
+        self.assertEqual(result["summary"]["success"], 2)
+        self.assertEqual(len(self.moves), 5)
+        self.assertEqual(self.list_calls - before, 7)  # 1 preflight + 3 detach + 3 join reads
+        self.assertTrue(all(entry["status"] == "success" for entry in self.n._move_ledger().values()))
+
+    def test_unresolved_detach_target_stays_unknown_and_blocks_replay_after_restart(self):
+        self.existing_group(4)
+        self.detach_lag = 10
+        rows = [[301, 101], [301, 102], [302, 103], [302, 104]]
+        before = self.list_calls
+        self.sleep_mock.reset_mock()
+        result = self.n.merge_batch(self.preview(rows)["preview_id"])
+        self.assertEqual(result["summary"]["unknown"], 2)
+        self.assertEqual(len(self.moves), 3)
+        self.assertTrue(all("targetIMT" not in body for body in self.moves))
+        self.assertFalse(self.n._merge_labels())
+        self.assertTrue(all(entry["status"] == "unknown" for entry in self.n._move_ledger().values()))
+        self.assertEqual(self.list_calls - before, 5)  # preflight + at most four read-only polls
+        self.assertTrue(all(call.args[0] >= 0.7 for call in self.sleep_mock.call_args_list))
+        self.assertEqual([call.args[0] for call in self.sleep_mock.call_args_list[-4:]], [0.7, 1.4, 2.8, 5.6])
+        worker = Nomenclature(lambda: Path(self.temp.name), cabinets=lambda: self.cabinets, cards_path=self.path)
+        preview = worker.preview_merge_excel("repeat.xlsx", self.workbook(rows))
+        self.assertEqual(worker.merge_batch(preview["preview_id"])["summary"]["unknown"], 2)
+        self.assertEqual(len(self.moves), 3)
+
+    def test_unresolved_join_does_not_save_number_or_repeat_even_when_later_applied(self):
+        self.join_lag = 10
+        result = self.n.merge_batch(self.preview([[301, 101], [301, 102]])["preview_id"])
+        self.assertEqual(result["summary"]["unknown"], 1)
+        self.assertFalse(self.n._merge_labels())
+        self.assertEqual(len(self.moves), 1)
+        self.remote[1]["imtID"] = 11
+        self.n.refresh_cards()
+        worker = Nomenclature(lambda: Path(self.temp.name), cabinets=lambda: self.cabinets, cards_path=self.path)
+        preview = worker.preview_merge_excel("repeat.xlsx", self.workbook([[301, 101], [301, 102]]))
+        self.assertEqual(worker.merge_batch(preview["preview_id"])["summary"]["unknown"], 1)
+        self.assertEqual(len(self.moves), 1)
+
+    def test_interdependent_join_partial_error_saves_only_confirmed_group_and_can_retry_rejected(self):
+        self.existing_group(4)
+        rows = [[301, 101], [301, 102], [302, 103], [302, 104]]
+        self.error = {100103: 400}
+        result = self.n.merge_batch(self.preview(rows)["preview_id"])
+        self.assertEqual([g["status"] for g in result["groups"]], ["success", "error"])
+        self.assertEqual(self.n._merge_labels()["a"], {"101": "301", "102": "301"})
+        self.error = None
+        worker = Nomenclature(lambda: Path(self.temp.name), cabinets=lambda: self.cabinets, cards_path=self.path)
+        preview = worker.preview_merge_excel("repeat.xlsx", self.workbook(rows))
+        result = worker.merge_batch(preview["preview_id"])
+        self.assertEqual(result["summary"]["success"], 2)
+        self.assertEqual(len(self.moves), 6)
+        self.assertEqual(self.moves[-1], {"targetIMT": 100103, "nmIDs": [104]})
+
+    def test_http_interdependent_groups_accept_preview_and_apply_in_one_batch(self):
+        from app import main
+
+        self.existing_group(4)
+        with patch.object(main, "nomenclature", self.n), patch.object(main.draft_store, "audit"), \
+                patch.object(main, "_opiu_wb_tokens", return_value=[]):
+            client = TestClient(main.app)
+            preview = client.post("/api/nomenclature/wb-merges/preview", files={
+                "file": ("groups.xlsx", self.workbook([[301, 101], [301, 102], [302, 103], [302, 104]]))})
+            self.assertEqual(preview.status_code, 200)
+            self.assertEqual(preview.json()["valid_count"], 2)
+            result = client.post("/api/nomenclature/wb-merges/batch", json={
+                "confirmed": True, "preview_id": preview.json()["preview_id"]})
+            self.assertEqual(result.status_code, 200)
+            self.assertEqual(result.json()["summary"]["success"], 2)
+            cards = {c["nm"]: c for c in client.get("/api/nomenclature/wb-merges").json()["cards"]}
+            self.assertEqual([cards[nm]["merge_label"] for nm in range(101, 105)], ["301", "301", "302", "302"])
+            self.assertTrue(all(c["merge_size"] == 2 for c in cards.values()))
 
     def test_pet_kind_uses_title_and_subject_with_word_boundaries_and_case(self):
         cases = [
@@ -910,7 +1448,7 @@ function filter(root,name,value) {
   assert(!root.querySelector('tbody').innerHTML.includes('<td>103</td>'));
 })().catch(error=>{console.error(error);process.exitCode=1;});
 """
-        result = subprocess.run([shutil.which("node"), "-"], input=script, text=True,
+        result = subprocess.run([shutil.which("node"), "-"], input=script, text=True, encoding="utf-8",
                                 capture_output=True, cwd=Path(__file__).parent, timeout=20)
         self.assertEqual(result.returncode, 0, result.stderr)
 

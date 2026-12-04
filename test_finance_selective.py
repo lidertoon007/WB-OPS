@@ -79,4 +79,3 @@ class BootstrapTest(unittest.TestCase):
             self.assertEqual(result.returncode,0,result.stdout+result.stderr)
             self.assertEqual(report.read_bytes(),b'previous report')
             self.assertEqual({p.name for p in (root/'cache/normalized').glob('*.json')},{'wb_month.json','wb_day.json','ym_month.json','ym_day.json'})
-

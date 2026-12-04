@@ -11,6 +11,7 @@ from app.models import OrderStatus
 
 
 class ReviewFilters(BaseModel):
+    marketplace: str = Field(default="wildberries", pattern="^(wildberries|ozon)$")
     rating: int | None = Field(default=None, ge=1, le=5)
     order_status: OrderStatus | None = None
     product_id: int | None = Field(default=None, ge=1)
@@ -135,7 +136,7 @@ class BulkReplySender:
                     result = {"item_id": selected["item_id"], "status": "skipped", "reason": "Черновик изменился после подтверждения списка"}
                 elif item is None or item.item_type.value != "review" or item.cabinet_id != selected["cabinet_id"] or any(
                     expected[name] is not None and str(getattr(item, name)) != str(expected[name])
-                    for name in ("rating", "order_status", "product_id", "cabinet_id")
+                    for name in ("rating", "order_status", "product_id", "cabinet_id", "marketplace")
                 ):
                     result = {"item_id": selected["item_id"], "status": "skipped", "reason": "Отзыв больше не соответствует подтверждённым фильтрам"}
                 else:
@@ -157,7 +158,7 @@ class BulkReplySender:
                 data["processed"] = index + 1
                 self._save(token, data)
                 # Stop on authorization/rate-limit errors. No blind retries.
-                if result["status"] == "failed" and any(code in result["reason"] for code in ("WB API 401", "WB API 403", "WB API 402", "WB API 429")):
+                if result["status"] == "failed" and any(f"{mp} API {code}" in result["reason"] for mp in ("WB", "Ozon") for code in (401, 403, 402, 429)):
                     data["status"] = "stopped"
                     data["reason"] = result["reason"]
                     self._save(token, data)

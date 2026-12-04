@@ -539,6 +539,7 @@ window.WBOPSMerges = (() => {
     busy = true; table(); message('Проверяю свежие карточки WB и последовательно отправляю группы. Дождитесь итогов…');
     try {
       batchResult = await api('/api/nomenclature/wb-merges/batch', {confirmed: true, preview_id: previewId});
+      if (preview && batchResult.retryable === true && batchResult.preview_id === previewId) preview.preview_id = previewId;
       // Persisted successful outcomes can be shown immediately, even if list reload fails.
       // Unknown/error joins never acquire a label; confirmed individual exits clear theirs.
       for (const group of batchResult.groups || []) {
@@ -552,6 +553,7 @@ window.WBOPSMerges = (() => {
       selected = [];
       const summary = batchResult.summary || {};
       let text = `Обработка завершена. Принято WB: ${summary.success || 0}, ошибок: ${summary.error || 0}, неизвестный статус: ${summary.unknown || 0}.`;
+      if (batchResult.retryable === true) text += ' Карточки WB временно недоступны; изменения не отправлены. Можно повторить подтверждение без загрузки Excel.';
       if (summary.unknown) text += ' Проверьте результат в WB перед новой операцией с этими карточками.';
       try { await load(); } catch (e) { text += ` Список карточек не обновлён: ${e.message}`; }
       message(text);

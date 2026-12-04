@@ -54,6 +54,9 @@ class DraftStore:
                 "review_topics": "TEXT NOT NULL DEFAULT '[]'",
                 "review_sentiment": "TEXT NOT NULL DEFAULT 'neutral'",
                 "wb_unanswered": "INTEGER",
+                "remote_id": "TEXT",
+                "remote_reply_status": "TEXT NOT NULL DEFAULT ''",
+                "remote_reply_text": "TEXT NOT NULL DEFAULT ''",
             }
             for name, definition in inbox_additions.items():
                 if name not in columns:
@@ -220,23 +223,27 @@ class DraftStore:
                 connection.execute(
                     "INSERT INTO inbox_items(id,cabinet_id,item_type,text,rating,product_id,created_at,order_status,"
                     "author_name,marketplace,product_name,brand,has_photo,has_video,review_topics,review_sentiment,"
-                    "vendor_code,review_photos) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+                    "vendor_code,review_photos,remote_id,remote_reply_status,remote_reply_text) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
                     "ON CONFLICT(id) DO UPDATE SET cabinet_id=excluded.cabinet_id,item_type=excluded.item_type,"
                     "text=excluded.text,rating=excluded.rating,product_id=excluded.product_id,created_at=excluded.created_at,"
                     "order_status=excluded.order_status,author_name=excluded.author_name,marketplace=excluded.marketplace,"
-                    "product_name=excluded.product_name,brand=excluded.brand,has_video=excluded.has_video,"
+                    "product_name=CASE WHEN excluded.marketplace='ozon' AND excluded.product_id=inbox_items.product_id THEN COALESCE(excluded.product_name,inbox_items.product_name) ELSE excluded.product_name END,brand=excluded.brand,has_video=excluded.has_video,"
                     "review_topics=excluded.review_topics,review_sentiment=excluded.review_sentiment,wb_unanswered=NULL,"
                     "has_photo=CASE WHEN excluded.review_photos IS NULL AND inbox_items.review_photos IS NOT NULL "
                     "THEN MAX(excluded.has_photo,inbox_items.has_photo) ELSE excluded.has_photo END,"
                     "vendor_code=COALESCE(excluded.vendor_code, CASE WHEN inbox_items.product_id=excluded.product_id "
                     "THEN inbox_items.vendor_code END),"
-                    "review_photos=COALESCE(excluded.review_photos,inbox_items.review_photos)",
+                    "review_photos=COALESCE(excluded.review_photos,inbox_items.review_photos),"
+                    "remote_id=excluded.remote_id,"
+                    "remote_reply_status=CASE WHEN excluded.remote_reply_status='' AND EXISTS(SELECT 1 FROM app_settings WHERE key='reply_delivery:' || inbox_items.id AND value IN ('sending','sent','uncertain')) THEN inbox_items.remote_reply_status ELSE excluded.remote_reply_status END,"
+                    "remote_reply_text=CASE WHEN excluded.remote_reply_status='' AND EXISTS(SELECT 1 FROM app_settings WHERE key='reply_delivery:' || inbox_items.id AND value IN ('sending','sent','uncertain')) THEN inbox_items.remote_reply_text ELSE excluded.remote_reply_text END",
                     (item.id, item.cabinet_id, item.item_type.value, item.text, item.rating, item.product_id,
                      item.created_at.isoformat(), item.order_status.value, item.author_name, item.marketplace,
                      item.product_name, item.brand, int(item.has_photo or bool(photos)), int(item.has_video),
                      json.dumps(markup.topics if markup else [], ensure_ascii=False),
                      markup.sentiment if markup else "neutral", (item.vendor_code or "").strip() or None,
-                     json.dumps([photo.model_dump() for photo in photos]) if photos is not None else None),
+                     json.dumps([photo.model_dump() for photo in photos]) if photos is not None else None,
+                     item.remote_id, item.remote_reply_status, item.remote_reply_text),
                 )
         return len(items)
 
@@ -275,15 +282,15 @@ class DraftStore:
                 )
         return len(items)
 
-    def list_inbox(self, item_type: str | None = None, rating: int | None = None, product_id: int | None = None, order_status: str | None = None, search: str | None = None, status: str | None = None, limit: int = 200, offset: int = 0, cabinet_id: str | None = None) -> list[InboxItem]:
+    def list_inbox(self, item_type: str | None = None, rating: int | None = None, product_id: int | None = None, order_status: str | None = None, search: str | None = None, status: str | None = None, limit: int = 200, offset: int = 0, cabinet_id: str | None = None, marketplace: str | None = None) -> list[InboxItem]:
         with self._connect() as connection:
             connection.row_factory = sqlite3.Row
-            publication_clause = "COALESCE(d.published,0)=1" if status == "published" else "COALESCE(d.published,0)=0"
+            publication_clause = "(COALESCE(d.published,0)=1 OR i.remote_reply_status='published')" if status == "published" else "COALESCE(d.published,0)=0 AND i.remote_reply_status=''"
             rows = connection.execute(f"SELECT i.* FROM inbox_items i LEFT JOIN reply_drafts d ON d.item_id=i.id WHERE {publication_clause} ORDER BY i.created_at DESC").fetchall()
         items = [self._inbox_item(row) for row in rows]
         drafts = {draft.item_id: draft for draft in self.list()}
         query = (search or "").strip().lower()
-        filtered = [item for item in items if (not cabinet_id or item.cabinet_id == cabinet_id) and (not item_type or item.item_type.value == item_type) and (rating is None or item.rating == rating) and (product_id is None or item.product_id == product_id) and (not order_status or (item.item_type.value == "review" and item.order_status.value == order_status)) and (not query or query in item.text.lower() or query in item.id.lower() or query in str(item.product_id or "").lower()) and (not status or ("published" if drafts.get(item.id, None) and drafts[item.id].published else "draft") == status)]
+        filtered = [item for item in items if (not marketplace or item.marketplace == marketplace) and (not cabinet_id or item.cabinet_id == cabinet_id) and (not item_type or item.item_type.value == item_type) and (rating is None or item.rating == rating) and (product_id is None or item.product_id == product_id) and (not order_status or (item.item_type.value == "review" and item.order_status.value == order_status)) and (not query or query in item.text.lower() or query in item.id.lower() or query in str(item.product_id or "").lower()) and (not status or ("published" if item.remote_reply_status == "published" or (drafts.get(item.id, None) and drafts[item.id].published) else "draft") == status)]
         return filtered[max(offset, 0):max(offset, 0) + min(max(limit, 1), 500)]
 
     def list_inbox_overview(self, item_type: str | None = None, rating: int | None = None, product_id: int | None = None, order_status: str | None = None, search: str | None = None, status: str | None = None, topic: str | None = None, sentiment: str | None = None, date_from: str | None = None, date_to: str | None = None, sort: str = "desc", limit: int = 25, offset: int = 0, cabinet_id: str | None = None) -> list[dict[str, object]]:

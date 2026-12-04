@@ -8,6 +8,7 @@ import time
 from collections import defaultdict
 from datetime import datetime
 from pathlib import Path
+from uuid import uuid4
 
 from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.openapi.docs import get_swagger_ui_html
@@ -30,6 +31,7 @@ from app.services.analytics import TAGS as ANALYTICS_TAGS
 from app.services.complaints import ComplaintService
 from app.services.replies import ReplyService
 from app.services.publishing import ReplyPublisher
+from app.services.ozon_reviews import OzonReviewClient
 from app.services.bulk_replies import BulkPreviewRequest, BulkReplySender, BulkSendRequest
 from app.services.complaint_browser import ComplaintBrowser, ComplaintPrepareRequest, ComplaintSubmitRequest
 from app.services.reports import ReportImporter
@@ -73,7 +75,7 @@ settings = get_settings()
 STATIC_DIR = Path(__file__).parent / "static"
 DASHBOARD_FILE = STATIC_DIR / "dashboard.html"
 DASHBOARD_PAGES = ("workspace", "abc", "products", "cabinets", "knowledge", "analytics", "reviews", "templates", "recommendations", "settings", "ai", "import", "questions", "chats", "messengers", "profile", "finances", "unit-economics", "notifications", "team", "complaints", "nomenclature", "dashboard", "dashboard-ozon", "rnp", "transfer", "repricer", "stocks", "fbs-analytics", "penalties", "ads", "planfact", "ab", "card-comparisons")
-DASHBOARD_PAGES = (*DASHBOARD_PAGES, "wb-merges", "ozon-merges")
+DASHBOARD_PAGES = (*DASHBOARD_PAGES, "wb-merges", "reviews/ozon", "ozon-merges")
 DASHBOARD_PATHS = {"/", *(f"/{page}" for page in DASHBOARD_PAGES)}
 app = FastAPI(
     title=settings.app_name,
@@ -182,7 +184,7 @@ manual_send_file = Path("data/manual_send.json")
 manual_send_enabled = manual_send_file.exists() and json.loads(manual_send_file.read_text(encoding="utf-8")).get("enabled") is True
 # ReplyPublisher historically calls its loader with the env JSON argument;
 # keep that interface while resolving the persisted local cabinet list here.
-reply_publisher = ReplyPublisher(draft_store, settings, lambda _raw: configured_cabinets(), manual_send_enabled=manual_send_enabled)
+reply_publisher = ReplyPublisher(draft_store, settings, lambda _raw: configured_cabinets(), manual_send_enabled=manual_send_enabled, validator=reply_service.validate)
 bulk_sender = BulkReplySender(draft_store, reply_publisher)
 complaint_browser = ComplaintBrowser(store=draft_store)
 bulk_sender.recover_interrupted()
@@ -501,6 +503,107 @@ async def perform_sync(cabinet_id: str) -> dict[str, object]:
     return {"cabinet_id": cabinet.id, "received": len(items), "drafts_created": len(items), "published": 0}
 
 
+_ozon_sync_locks: dict[str, asyncio.Lock] = {}
+_ozon_sync_tasks: set[asyncio.Task] = set()
+
+
+def _ozon_job_key(cabinet_id):
+    return f"ozon_reviews_job:{cabinet_id}"
+
+
+def _ozon_job(cabinet_id):
+    raw = draft_store.get_setting(_ozon_job_key(cabinet_id), "")
+    try:
+        value = json.loads(raw) if raw else {}
+    except ValueError:
+        value = {}
+    data = {"status": "idle", "cabinet_id": cabinet_id, "received": 0, "drafts_created": 0, "published": 0, "error": "", "warnings": [], **value}
+    if data["status"] == "running" and data.get("_lease_until", 0) < time.time():
+        data.update(status="error", error="Загрузка Ozon прервана: нет связи с исполнителем. Запустите загрузку заново.")
+        with draft_store._connect() as connection:
+            updated = connection.execute("UPDATE app_settings SET value=? WHERE key=? AND value=?", (json.dumps(data, ensure_ascii=False), _ozon_job_key(cabinet_id), raw))
+        if updated.rowcount != 1:
+            return _ozon_job(cabinet_id)  # Another worker renewed the lease first.
+    return data
+
+
+def _public_ozon_job(data):
+    return {key: value for key, value in data.items() if not key.startswith("_")}
+
+
+def _update_ozon_job(job_cabinet_id, owner, **changes):
+    key = _ozon_job_key(job_cabinet_id)
+    with draft_store._connect() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        row = connection.execute("SELECT value FROM app_settings WHERE key=?", (key,)).fetchone()
+        if not row:
+            return False
+        data = json.loads(row[0])
+        if data.get("_owner") != owner or data.get("status") != "running":
+            return False
+        data.update(changes)
+        connection.execute("UPDATE app_settings SET value=? WHERE key=?", (json.dumps(data, ensure_ascii=False), key))
+        return True
+
+
+async def _ozon_heartbeat(cabinet_id, owner):
+    while True:
+        await asyncio.sleep(15)
+        if not _update_ozon_job(cabinet_id, owner, _lease_until=time.time() + 120):
+            return
+
+
+async def _run_ozon_job(cabinet_id, owner):
+    heartbeat = asyncio.create_task(_ozon_heartbeat(cabinet_id, owner))
+    try:
+        result = await perform_ozon_sync(cabinet_id, owner)
+        data = {**result, "status": "completed", "error": ""}
+    except asyncio.CancelledError:
+        data = {**_ozon_job(cabinet_id), "status": "error", "error": "Загрузка Ozon прервана остановкой сервиса. Запустите загрузку заново."}
+        _update_ozon_job(cabinet_id, owner, **_public_ozon_job(data))
+        raise
+    except Exception as exc:
+        message = str(exc.detail) if isinstance(exc, HTTPException) else str(exc) if isinstance(exc, WBApiError) else "Не удалось завершить загрузку отзывов Ozon"
+        data = {**_ozon_job(cabinet_id), "status": "error", "error": message}
+        draft_store.audit("ozon_reviews_sync_error", cabinet_id, message[:500])
+    finally:
+        heartbeat.cancel()
+        await asyncio.gather(heartbeat, return_exceptions=True)
+    _update_ozon_job(cabinet_id, owner, **_public_ozon_job(data))
+
+
+async def perform_ozon_sync(cabinet_id: str, owner: str | None = None) -> dict[str, object]:
+    cabinet = next((c for c in configured_cabinets() if c.id == cabinet_id), None)
+    if cabinet is None or cabinet.marketplace != "ozon":
+        raise HTTPException(404, "Кабинет Ozon не найден")
+    if not cabinet.enabled or not cabinet.reviews:
+        raise HTTPException(409, "Кабинет или отзывы Ozon выключены")
+    lock = _ozon_sync_locks.setdefault(cabinet_id, asyncio.Lock())
+    if lock.locked():
+        raise HTTPException(409, "Отзывы этого кабинета Ozon уже загружаются")
+    async with lock:
+        # Fetch the complete snapshot before updating anything: partial pages or
+        # access failures must not erase the existing queue or operator drafts.
+        client = OzonReviewClient(cabinet.token, cabinet.client_id, cabinet.id)
+        items = await client.fetch_history()
+        if owner and not _update_ozon_job(cabinet_id, owner, _lease_until=time.time() + 120):
+            raise WBApiError("Задание Ozon больше не принадлежит этому исполнителю; сохранение отменено")
+        draft_store.save_inbox(items)
+        generated = 0
+        for index, item in enumerate(items):
+            if not item.remote_reply_status and draft_store.get(item.id) is None:
+                draft_store.save_generated(reply_service.draft(item))
+                generated += 1
+            if index % 20 == 0:
+                # Keep the lease alive while composing a large history backlog.
+                await asyncio.sleep(0)
+        from datetime import timezone
+        now = datetime.now(timezone.utc).isoformat()
+        draft_store.set_setting(f"ozon_reviews_sync:{cabinet.id}", now)
+        draft_store.audit("ozon_reviews_sync", cabinet.id, f"received={len(items)};drafts={generated}")
+        return {"cabinet_id": cabinet.id, "received": len(items), "drafts_created": generated, "published": 0, "warnings": getattr(client, "warnings", [])}
+
+
 async def auto_sync_loop() -> None:
     global auto_sync_enabled
     while True:
@@ -572,6 +675,11 @@ async def stop_scheduler() -> None:
         task.cancel()
     if tasks:
         await asyncio.gather(*tasks, return_exceptions=True)
+    ozon_tasks = list(_ozon_sync_tasks)
+    for task in ozon_tasks:
+        task.cancel()
+    if ozon_tasks:
+        await asyncio.gather(*ozon_tasks, return_exceptions=True)
     await complaint_browser.close()
 
 
@@ -974,6 +1082,38 @@ async def sync_cabinet(cabinet_id: str) -> dict[str, object]:
         raise HTTPException(status_code=status, detail=str(exc)) from exc
 
 
+@app.post("/api/ozon/sync/{cabinet_id}")
+async def sync_ozon_reviews(cabinet_id: str) -> dict[str, object]:
+    cabinet = next((c for c in configured_cabinets() if c.id == cabinet_id and c.marketplace == "ozon"), None)
+    if cabinet is None:
+        raise HTTPException(404, "Кабинет Ozon не найден")
+    if not cabinet.enabled or not cabinet.reviews or not cabinet.token or not cabinet.client_id:
+        raise HTTPException(409, "Включите кабинет и отзывы Ozon, настройте Client ID и API-ключ")
+    key = _ozon_job_key(cabinet_id)
+    with draft_store._connect() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        row = connection.execute("SELECT value FROM app_settings WHERE key=?", (key,)).fetchone()
+        if row:
+            current = json.loads(row[0])
+            if current.get("status") == "running" and current.get("_lease_until", 0) >= time.time():
+                return _public_ozon_job(current)
+        owner = uuid4().hex
+        data = {"status": "running", "cabinet_id": cabinet_id, "received": 0, "drafts_created": 0, "published": 0, "error": "",
+                "_owner": owner, "_lease_until": time.time() + 120}
+        connection.execute("INSERT OR REPLACE INTO app_settings(key,value) VALUES(?,?)", (key, json.dumps(data)))
+    task = asyncio.create_task(_run_ozon_job(cabinet_id, owner))
+    _ozon_sync_tasks.add(task)
+    task.add_done_callback(_ozon_sync_tasks.discard)
+    return _public_ozon_job(data)
+
+
+@app.get("/api/ozon/sync/{cabinet_id}/status")
+def ozon_reviews_sync_status(cabinet_id: str) -> dict[str, object]:
+    if not any(c.id == cabinet_id and c.marketplace == "ozon" for c in configured_cabinets()):
+        raise HTTPException(404, "Кабинет Ozon не найден")
+    return _public_ozon_job(_ozon_job(cabinet_id))
+
+
 @app.post("/api/import/reviews")
 async def import_reviews(request: Request) -> dict[str, object]:
     payload = await request.json()
@@ -992,8 +1132,8 @@ async def import_reviews(request: Request) -> dict[str, object]:
         if cabinet is None:
             results.append({"cabinet_id": cabinet_id, "status": "error", "reason": "Кабинет не найден"})
             continue
-        if analytics_only and cabinet.marketplace != "wildberries":
-            results.append({"cabinet_id": cabinet_id, "status": "error", "reason": "Импорт истории поддерживается только для Wildberries"})
+        if cabinet.marketplace != "wildberries":
+            results.append({"cabinet_id": cabinet_id, "status": "error", "reason": "Этот импорт поддерживается только для Wildberries. История Ozon загружается во вкладке отзывов Ozon."})
             continue
         try:
             items = await WBFeedbackClient(cabinet.token, settings.feedbacks_api_base_url).fetch_history(date_from, date_to, with_answered=True)
@@ -1058,7 +1198,7 @@ def run_auto_replies(limit: int = Query(default=100, ge=1, le=500)) -> dict[str,
     settings_value = get_auto_reply_settings()
     if not settings_value.enabled:
         raise HTTPException(409, "Автоответы выключены в настройках")
-    items = draft_store.list_inbox(item_type="review", status="draft", limit=limit)
+    items = draft_store.list_inbox(item_type="review", status="draft", limit=limit, marketplace="wildberries")
     results = [process_auto_review(item) for item in items]
     generated = sum(1 for result in results if result["status"] in {"moderation", "ready"})
     draft_store.audit("auto_replies_run", details=f"checked={len(results)};generated={generated}")
@@ -1238,8 +1378,8 @@ def update_complaint(item_id: str, update: ComplaintUpdate) -> ComplaintCase:
 
 
 @app.get("/api/inbox", response_model=list[InboxItem])
-def list_inbox(item_type: str | None = Query(default=None, pattern="^(review|question)$"), rating: int | None = Query(default=None, ge=1, le=5), product_id: int | None = Query(default=None), order_status: OrderStatus | None = Query(default=None), search: str | None = Query(default=None, max_length=100), status: str | None = Query(default=None, pattern="^(draft|published)$"), limit: int = Query(default=200, ge=1, le=500), offset: int = Query(default=0, ge=0)) -> list[InboxItem]:
-    return draft_store.list_inbox(item_type=item_type, rating=rating, product_id=product_id, order_status=order_status, search=search, status=status, limit=limit, offset=offset)
+def list_inbox(item_type: str | None = Query(default=None, pattern="^(review|question)$"), rating: int | None = Query(default=None, ge=1, le=5), product_id: int | None = Query(default=None), order_status: OrderStatus | None = Query(default=None), search: str | None = Query(default=None, max_length=100), status: str | None = Query(default=None, pattern="^(draft|published)$"), limit: int = Query(default=200, ge=1, le=500), offset: int = Query(default=0, ge=0), marketplace: str | None = Query(default=None, pattern="^(wildberries|ozon|yandex)$")) -> list[InboxItem]:
+    return draft_store.list_inbox(item_type=item_type, rating=rating, product_id=product_id, order_status=order_status, search=search, status=status, limit=limit, offset=offset, marketplace=marketplace)
 
 
 @app.get("/api/inbox/overview")
@@ -1772,7 +1912,8 @@ def reviews_list(item_type: str = Query("review", pattern="^(review|question)$")
     data = review_list.query(**filters, limit=limit, offset=offset, with_warnings=reply_service.validate)
     if meta:
         data["meta"] = {
-            "cabinets": [c.public() for c in configured_cabinets()],
+            "cabinets": [{**c.public(), **({"supported": True, "reviews_supported": True,
+                "token_configured": bool(c.token and c.client_id)} if c.marketplace == "ozon" and item_type == "review" else {})} for c in configured_cabinets()],
             "marketplaces": CABINET_MARKETPLACES, "answer_statuses": ANSWER_STATUSES, "order_statuses": ORDER_STATUSES,
             "tags": [{"tag": k, "title": v[0], "icon": TAG_ICONS.get(k, "•"), "positive": bool(v[1]), "negative": bool(v[2])} for k, v in ANALYTICS_TAGS.items()],
             "publishing": {"enabled": not settings.dry_run or manual_send_enabled},

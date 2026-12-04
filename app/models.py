@@ -51,6 +51,10 @@ class InboxItem(BaseModel):
     has_video: bool = False
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     answered_in_wb: bool | None = None
+    # Ozon identifiers are namespaced locally; never send the local ID to Seller API.
+    remote_id: str | None = None
+    remote_reply_status: str = ""
+    remote_reply_text: str = ""
 
 
 class ReplyDraft(BaseModel):

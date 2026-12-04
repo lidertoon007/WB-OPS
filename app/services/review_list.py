@@ -23,12 +23,20 @@ ANSWER_STATUSES = {
     "rework": "На доработке",
     "error": "Ошибка отправки",
     "published": "Отвечен",
+    "moderation": "На модерации Ozon",
+    "rejected": "Отклонён Ozon",
 }
 ORDER_STATUSES = {"buyout": "Выкуп", "rejected": "Отказ", "returned": "Возврат", "notSpecified": "Не указан"}
-METHOD_LABELS = {"ai": "Ответ ИИ", "individual": "Сборщик", "templates": "Шаблон", "knowledge": "Прошлый ответ", "manual": "Вручную"}
+METHOD_LABELS = {"ai": "Ответ ИИ", "individual": "Сборщик", "templates": "Шаблон", "knowledge": "Прошлый ответ", "manual": "Вручную", "marketplace": "В Ozon Seller"}
 
 
 def answer_status(row) -> str:
+    if row.get("remote_reply_status") == "pending":
+        return "moderation"
+    if row.get("remote_reply_status") == "rejected":
+        return "rejected"
+    if row.get("remote_reply_status") == "published":
+        return "published"
     if row["published"]:
         return "published"
     if row["delivery"] in ("uncertain", "sending"):
@@ -82,7 +90,7 @@ class ReviewList:
             c.row_factory = sqlite3.Row
             rows = [dict(r) for r in c.execute(
                 "SELECT i.id, i.cabinet_id, i.text, i.rating, i.product_id, i.created_at, i.order_status, i.author_name, i.marketplace, "
-                "i.product_name, i.vendor_code, i.review_photos, i.has_photo, i.has_video, i.wb_unanswered, "
+                "i.product_name, i.vendor_code, i.review_photos, i.has_photo, i.has_video, i.wb_unanswered, i.remote_reply_status, i.remote_reply_text, "
                 "d.text AS draft_text, COALESCE(d.confirmed,0) AS confirmed, "
                 "COALESCE(d.published,0) AS published, COALESCE(d.moderation_status,'pending') AS moderation_status, "
                 "COALESCE(d.moderation_comment,'') AS moderation_comment, COALESCE(d.user_edited,0) AS user_edited, COALESCE(d.source,'') AS source, "
@@ -93,12 +101,16 @@ class ReviewList:
             generated = dict(c.execute("SELECT item_id, text FROM draft_history WHERE id IN "
                                        "(SELECT MAX(id) FROM draft_history WHERE action='generated' GROUP BY item_id)").fetchall())
         for r in rows:
+            if r["remote_reply_status"] and r["remote_reply_text"]:
+                r["draft_text"] = r["remote_reply_text"]
+                if not r["published"]:
+                    r["source"] = "marketplace"
             r["published"] = bool(r["published"])
             r["status"] = answer_status(r)
             r["published_at"], r["published_by"] = published.get(r["id"], (None, None))
             last = generated.get(r["id"])
             edited = (" ".join(last.split()) != " ".join((r["draft_text"] or "").split())) if last is not None else bool(r["user_edited"] and r["published"])
-            r["method"] = "manual" if (edited and r["draft_text"] is not None) else (r["source"] or ("templates" if r["draft_text"] is not None else None))
+            r["method"] = "marketplace" if r["source"] == "marketplace" else "manual" if (edited and r["draft_text"] is not None) else (r["source"] or ("templates" if r["draft_text"] is not None else None))
         return rows
 
     def query(self, *, item_type="review", search="", date_from=None, date_to=None, marketplace=None, cabinet_id=None,
@@ -124,8 +136,10 @@ class ReviewList:
                 continue
             if product_id and r["product_id"] != product_id:
                 continue
-            r["product_name"] = r["product_name"] or names.get(r["product_id"], "")
-            r["vendor_code"] = r["vendor_code"] or vendor.get(str(r["product_id"]), "")
+            # WB nmID and Ozon SKU are unrelated namespaces.
+            is_wb = (r["marketplace"] or "wildberries") == "wildberries"
+            r["product_name"] = r["product_name"] or (names.get(r["product_id"], "") if is_wb else "")
+            r["vendor_code"] = r["vendor_code"] or (vendor.get(str(r["product_id"]), "") if is_wb else "")
             if term:
                 hay = " ".join(str(x or "") for x in (r["text"], r["author_name"], r["product_name"], r["product_id"], r["vendor_code"], r["draft_text"], r["id"])).lower().replace("ё", "е")
                 if term not in hay:
@@ -144,10 +158,10 @@ class ReviewList:
         counts = {k: 0 for k in ANSWER_STATUSES}
         for r in base:
             counts[r["status"]] += 1
-            if r["status"] != "published" and r["wb_unanswered"] != 0:
+            if r["status"] not in ("published", "moderation", "rejected") and r["wb_unanswered"] != 0:
                 counts["unanswered"] += 1
         if answer:
-            base = [r for r in base if (r["status"] != "published" and r["wb_unanswered"] != 0 if answer == "unanswered" else r["status"] == answer)]
+            base = [r for r in base if (r["status"] not in ("published", "moderation", "rejected") and r["wb_unanswered"] != 0 if answer == "unanswered" else r["status"] == answer)]
         base.sort(key=lambda r: r["created_at"] or "", reverse=sort != "asc")
         page = base[max(0, offset):max(0, offset) + max(1, min(limit, 200))]
         cabinets = self.cabinet_names()
