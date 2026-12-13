@@ -106,7 +106,15 @@ window.WBOPSPenalties = (() => {
     if (s.status === 'running') notes.push(esc(s.message || 'Читаю отчёты WB…'));
     if (s.status === 'error') notes.push(esc(s.message));
     if (!d.synced_at && s.status !== 'running' && d.download !== 'running' && s.status !== 'error') notes.push('Отчётов реализации ещё нет. Нажмите «Обновить из WB».');
+    notes.push(...coverageNotes(d, st.f, period()[1]));
     root.querySelector('[data-notes]').innerHTML = notes.map(n => `<div class="db-note">${n}</div>`).join('');
+  }
+  function coverageNotes(d, filters, periodEnd) {
+    const notes = [], latest = [d.last_day, d.last_sale].filter(Boolean).sort().pop();
+    if (d.synced_at && latest && periodEnd > latest && latest < iso(addDays(new Date(), -1)))
+      notes.push(`Последняя операция в загруженных отчётах — ${ru(latest)}. Штрафы за более поздние дни могут отсутствовать: нажмите «Обновить из WB».`);
+    if (filters.group) notes.push(`Выбран тип штрафов «${esc(gTitle(filters.group))}»; остальные типы скрыты. Для полного списка выберите «Все типы штрафов».`);
+    return notes;
   }
   function drawBody() {
     root.querySelectorAll('[data-tab]').forEach(b => { b.classList.toggle('active', b.dataset.tab === st.tab); b.setAttribute('aria-selected', String(b.dataset.tab === st.tab)); });

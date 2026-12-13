@@ -659,8 +659,12 @@ class ReportRunner:
         with self.lock:
             if self.run_lock is not None:
                 raise FinanceError("Отчёт уже собирается. Дождитесь окончания.")
-            cmd = [python or sys.executable, str(Path(finance_worker.__file__).resolve()), "opiu_all.py"]
-            cmd += ["--only-unit", "--from-cache"] if mode == "unit" else ["--no-unit"]
+            cmd = [python or sys.executable, str(Path(finance_worker.__file__).resolve())]
+            if mode == "penalties":
+                cmd += ["Wildberries/wb_finance.py", "--refresh-cache-only", "--no-excel"]
+            else:
+                cmd += ["opiu_all.py"]
+                cmd += ["--only-unit", "--from-cache"] if mode == "unit" else ["--no-unit"]
             if mode == "cache":
                 cmd += ["--from-cache", "--fill-missing"]   # чего нет в кэше — загрузить из API
             elif mode == "reload":

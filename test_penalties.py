@@ -50,6 +50,53 @@ class PenaltiesTests(unittest.TestCase):
         self.assertEqual(classify("Платное хранение возвратов на ПВЗ более 3 дней")[0], "pvz")
         self.assertEqual(clean_reason("Штраф за недовоз по поставке, поставка 41601114"), "Штраф за недовоз по поставке")
 
+    def test_stream_index_dedup_overlap_and_preserves_other_accounts(self):
+        older = self.cache / "ИП_2026-09-01_2026-09-30.json"
+        newer = self.cache / "ИП_2026-10-01_2026-10-31.json"
+        older.write_text(json.dumps({"rows": [row(100, "2026-09-20", "Штраф", penalty="30"),
+                                               row(101, "2026-10-01", "Штраф", penalty="999")], "reports": []}), encoding="utf-8")
+        newer.write_text(json.dumps({"rows": [row(101, "2026-10-01", "Штраф", penalty="10", deduction="2"),
+                                               row(101, "2026-10-01", "Штраф", penalty="999"),
+                                               row(102, "2026-10-02", "Продажа", retailAmount="120", quantity=2),
+                                               row(103, "2026-10-02", "Возврат", retailAmount="20", quantity=1)],
+                                     "reports": [{"reportId": 5, "dateFrom": "2026-10-01", "dateTo": "2026-10-03", "penaltySum": "10"}]}), encoding="utf-8")
+        files = [("2026-09-01", "2026-09-30", older), ("2026-10-01", "2026-10-31", newer)]
+        with self.store._connect() as c:
+            c.execute("INSERT INTO pen_rows VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)", ("other", 8, "2026-10-01", "penalty", "", "other", 44, 0, "", "", "", "", 0))
+        self.p._index_account("ИП", files)
+        with self.store._connect() as c:
+            self.assertEqual(c.execute("SELECT rrd_id,kind,amount FROM pen_rows WHERE account='ИП' ORDER BY rrd_id").fetchall(),
+                             [(-101, "deduction", 2.0), (100, "penalty", 30.0), (101, "penalty", 10.0)])
+            self.assertEqual(c.execute("SELECT revenue,qty FROM pen_sales WHERE account='ИП'").fetchone(), (100.0, 1.0))
+            self.assertEqual(c.execute("SELECT penalty_sum FROM pen_reports WHERE account='ИП'").fetchone(), (10.0,))
+            self.assertEqual(c.execute("SELECT amount FROM pen_rows WHERE account='other'").fetchone(), (44.0,))
+
+    def test_corrupt_source_does_not_replace_old_index(self):
+        self.assertEqual(self.p.sync()["status"], "done")
+        with self.store._connect() as c:
+            before = c.execute("SELECT * FROM pen_rows ORDER BY account,rrd_id").fetchall()
+        bad = self.cache / "ИП_2026-10-01_2026-11-30.json"
+        bad.write_text('{"rows":[{"rrdId":99,"rrDate":"2026-10-01","penalty":10}', encoding="utf-8")
+        self.assertEqual(self.p.sync(force=True)["status"], "error")
+        with self.store._connect() as c:
+            self.assertEqual(c.execute("SELECT * FROM pen_rows ORDER BY account,rrd_id").fetchall(), before)
+        self.assertFalse(list(self.store.path.parent.glob("penalty-index-*")))
+
+    def test_large_cache_is_streamed_without_whole_file_read(self):
+        path = self.cache / "ИП_2026-01-01_2026-12-31.json"
+        with path.open("w", encoding="utf-8") as f:
+            f.write('{"rows":[')
+            for i in range(6000):
+                if i: f.write(",")
+                json.dump(row(i + 100, "2026-12-01", "Штраф", penalty="1", bonusTypeName="x" * 200), f)
+            f.write('],"reports":[],"daily":null}')
+        # Whole-file reads/parses would regress peak memory on production-sized caches.
+        with mock.patch.object(Path, "read_text", side_effect=AssertionError("whole-file read")), \
+             mock.patch("json.loads", side_effect=AssertionError("whole-file parse")):
+            self.p._index_account("ИП", [("2026-01-01", "2026-12-31", path)])
+        with self.store._connect() as c:
+            self.assertEqual(c.execute("SELECT COUNT(*),SUM(amount) FROM pen_rows WHERE account='ИП'").fetchone(), (6000, 6000.0))
+
     def test_report(self):
         self.assertEqual(self.p.sync()["status"], "done")
         self.assertFalse(self.p.stale())
@@ -108,7 +155,8 @@ class PenaltiesTests(unittest.TestCase):
             self.assertFalse(self.p.stale())
 
             # The normal "Обновить из WB" path must start finance without holding a lock itself.
-            (root / "opiu_all.py").write_text("print('ok')", encoding="utf-8")
+            (root / "Wildberries").mkdir(exist_ok=True)
+            (root / "Wildberries" / "wb_finance.py").write_text("print('ok')", encoding="utf-8")
             with mock.patch.object(main, "finance_project", return_value=root), \
                  mock.patch.object(main, "sync_opiu_keys", return_value={}):
                 response = client.post("/api/penalties/sync", json={"download": True})

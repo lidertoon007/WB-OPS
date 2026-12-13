@@ -198,7 +198,11 @@ class WBClient:
 class DiskRows:
     """Repeatable report rows without retaining hundreds of MB of Python dicts."""
     def __init__(self, rows=()):
-        self._temp = tempfile.TemporaryDirectory(prefix="wb-finance-rows-")
+        # /tmp in the production container is a 64 MiB tmpfs. Large reports
+        # need a disk-backed temporary store on the writable OPIU volume.
+        temp_root = Path(__file__).resolve().parent.parent / ".tmp"
+        temp_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self._temp = tempfile.TemporaryDirectory(prefix="wb-finance-rows-", dir=temp_root)
         self._db = sqlite3.connect(str(Path(self._temp.name) / "rows.sqlite"))
         self._db.execute("PRAGMA cache_size=-1024")
         self._db.execute("PRAGMA journal_mode=OFF")
@@ -376,7 +380,7 @@ def closed_weeks(data, d_to):
     return DiskRows(r for r in data.get("rows") or [] if r.get("reportId") in ids), weekly
 
 
-def load_account(acc, d_from, d_to, cache_dir, from_cache, reload=False):
+def load_account(acc, d_from, d_to, cache_dir, from_cache, reload=False, strict=False):
     """Строки и список отчётов кабинета: закрытые недели — из еженедельных отчётов WB,
     дни после последней закрытой недели (по вчерашний) — из ежедневных отчётов.
     Закрытые недели прошлой загрузки берутся из кэша, из API — только новые (reload — загрузить всё заново).
@@ -420,6 +424,8 @@ def load_account(acc, d_from, d_to, cache_dir, from_cache, reload=False):
             try:
                 new_reports = [r for r in fetch_reports(client, week_from, d_to) if r.get("reportId") not in known]
             except RuntimeError as e:
+                if strict:
+                    raise
                 log(f"  список отчётов не получен, сверки новых недель не будет: {e}")
                 new_reports = []
             log(f"  новых отчётов: {len(new_reports)}, строк: {len(new_rows)}")
@@ -432,6 +438,8 @@ def load_account(acc, d_from, d_to, cache_dir, from_cache, reload=False):
         try:
             reports = fetch_reports(client, d_from, d_to)
         except RuntimeError as e:
+            if strict:
+                raise
             log(f"  список отчётов не получен, сверки не будет: {e}")
             reports = []
 
@@ -461,6 +469,8 @@ def load_account(acc, d_from, d_to, cache_dir, from_cache, reload=False):
             log(f"  ежедневных отчётов: {len(day_reports)}, строк: {len(day_rows)}"
                 + (f", дни {daily[0]} — {daily[1]}" if daily else ""))
         except RuntimeError as e:
+            if strict:
+                raise
             log(f"  ежедневные отчёты не получены, данные только по {weekly_end}: {e}")
 
     cache_dir.mkdir(exist_ok=True)
@@ -1180,6 +1190,8 @@ def main():
                     help="Не обращаться к API, собрать отчёт из данных прошлой загрузки (папка cache)")
     ap.add_argument("--reload", action="store_true",
                     help="Загрузить все недели заново (по умолчанию закрытые недели берутся из кэша)")
+    ap.add_argument("--refresh-cache-only", action="store_true",
+                    help="Обновить кэш WB для аналитики штрафов без сборки ОПиУ")
     args = ap.parse_args()
     global GRAIN
     GRAIN = args.grain
@@ -1223,6 +1235,16 @@ def main():
     checks, store_sales, store_by_article, store_catalog, store_goods = {}, {}, {}, {}, {}
     store_tax_base, store_tax_base_by_article = {}, {}
     cache_dir = here / "cache"
+
+    if args.refresh_cache_only:
+        if args.from_cache or args.reload or args.dump or not args.no_excel:
+            sys.exit("Для обновления кэша используйте --refresh-cache-only --no-excel")
+        for acc in accounts:
+            result = load_account(acc, d_from, d_to, cache_dir, False, strict=True)
+            rows, _, _ = result
+            print(f"[{acc.get('name') or 'Магазин'}] кэш обновлён: {len(rows)} строк", flush=True)
+            del rows, result
+        return
 
     def load(acc):
         try:

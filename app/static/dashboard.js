@@ -82,25 +82,24 @@ window.WBOPSDashboard = (() => {
   const mpq = () => mp === 'wb' ? '' : `?mp=${mp}`;
 
   // ---------------------------------------------------------------- периоды
-  function presets(last) {
-    const today = last ? parse(last) : addDays(new Date(), -1);
-    const list = [['yesterday', 'Вчера', today, today], ['days:7', 'Последние 7 дней', addDays(today, -6), today], ['days:30', 'Последние 30 дней', addDays(today, -29), today]];
-    const m0 = monday(today);
+  function presets() {
+    const now = new Date(), yesterday = addDays(now, -1);
+    const list = [['yesterday', 'Вчера', yesterday, yesterday], ['days:7', 'Последние 7 дней', addDays(yesterday, -6), yesterday], ['days:30', 'Последние 30 дней', addDays(yesterday, -29), yesterday]];
+    const m0 = monday(now);
     for (let i = 0; i < 12; i++) {
       const s = addDays(m0, -7 * i), e = addDays(s, 6);
-      list.push([`week:${i}`, `${isoWeek(s)} неделя (${ru(iso(s))} - ${ru(iso(e))})${i === 0 ? ' · текущая' : ''}`, s, e > today && i === 0 ? today : e]);
+      list.push([`week:${i}`, `${isoWeek(s)} неделя (${ru(iso(s))} - ${ru(iso(e))})${i === 0 ? ' · текущая' : ''}`, s, i === 0 ? (yesterday < s ? s : yesterday) : e]);
     }
     for (let i = 0; i < 12; i++) {
-      const s = new Date(today.getFullYear(), today.getMonth() - i, 1), e = new Date(s.getFullYear(), s.getMonth() + 1, 0);
-      list.push([`month:${i}`, `${MONTHS[s.getMonth()][0].toUpperCase() + MONTHS[s.getMonth()].slice(1)} ${s.getFullYear()}${i === 0 ? ' · текущий' : ''}`, s, e > today ? today : e]);
+      const s = new Date(now.getFullYear(), now.getMonth() - i, 1), e = new Date(s.getFullYear(), s.getMonth() + 1, 0);
+      list.push([`month:${i}`, `${MONTHS[s.getMonth()][0].toUpperCase() + MONTHS[s.getMonth()].slice(1)} ${s.getFullYear()}${i === 0 ? ' · текущий' : ''}`, s, i === 0 ? (yesterday < s ? s : yesterday) : e]);
     }
     list.push(['custom', 'Свой период…', null, null]);
     return list;
   }
   function resolve() {
-    const last = st.data?.options?.last_day;
     if (st.preset === 'custom' && st.from && st.to) return [st.from, st.to];
-    const p = presets(last).find(x => x[0] === st.preset) || presets(last).find(x => x[0] === 'week:1');
+    const p = presets().find(x => x[0] === st.preset) || presets().find(x => x[0] === 'week:1');
     return [iso(p[2]), iso(p[3])];
   }
 
@@ -144,7 +143,7 @@ window.WBOPSDashboard = (() => {
     }
     if (d.status === 'error') { root.querySelector('[data-grid]').innerHTML = `<div class="rv-empty"><b>Нет данных для дашборда</b><p class="muted">${esc(d.message)}</p></div>`; return; }
     st.data = d;
-    if (st.preset !== 'custom') { const [f2, t2] = resolve(); if (f2 !== from || t2 !== to) return load(); }   // «вчера» = последний день с данными
+    if (st.preset !== 'custom') { const [f2, t2] = resolve(); if (f2 !== from || t2 !== to) return load(); }
     try { localStorage.setItem(MP[mp].key + '.filters', JSON.stringify({preset: st.preset, from: st.from, to: st.to, cabinet: st.cabinet, brand: st.brand, category: st.category, article: st.article})); } catch (e) { /* ignore */ }
     drawFilters(); drawNotes(); drawGrid();
     if (d.state && d.state.status === 'running') waitBuild(true);
@@ -171,8 +170,8 @@ window.WBOPSDashboard = (() => {
     const opt = (v, t, cur) => `<option value="${esc(v)}" ${String(v) === String(cur) ? 'selected' : ''}>${esc(t)}</option>`;
     const articles = o.articles.filter(a => (!st.brand || a.brand === st.brand) && (!st.category || a.category === st.category));
     root.querySelector('[data-filters]').innerHTML = `
-      <select data-f="preset" aria-label="Период" class="db-period">${presets(o.last_day).map(([k, t]) => opt(k, t, st.preset)).join('')}</select>
-      ${st.preset === 'custom' ? `<label class="db-date">с <input type="date" data-f="from" value="${from}" min="${o.first_day || ''}" max="${o.last_day || ''}"></label><label class="db-date">по <input type="date" data-f="to" value="${to}" min="${o.first_day || ''}" max="${o.last_day || ''}"></label>` : ''}
+      <select data-f="preset" aria-label="Период" class="db-period">${presets().map(([k, t]) => opt(k, t, st.preset)).join('')}</select>
+      ${st.preset === 'custom' ? `<label class="db-date">с <input type="date" data-f="from" value="${from}" min="${o.first_day || ''}" max="${iso(new Date())}"></label><label class="db-date">по <input type="date" data-f="to" value="${to}" min="${o.first_day || ''}" max="${iso(new Date())}"></label>` : ''}
       ${o.cabinets.length > 1 ? `<select data-f="cabinet" aria-label="Кабинет">${opt('', 'Все кабинеты', st.cabinet)}${o.cabinets.map(c => opt(c, c, st.cabinet)).join('')}</select>` : ''}
       <select data-f="brand" aria-label="Бренд">${opt('', 'Все бренды', st.brand)}${o.brands.map(b => opt(b, b, st.brand)).join('')}</select>
       <select data-f="category" aria-label="Категория">${opt('', 'Все категории', st.category)}${o.categories.map(b => opt(b, b, st.category)).join('')}</select>
@@ -188,7 +187,8 @@ window.WBOPSDashboard = (() => {
   }
 
   function drawNotes() {
-    const c = st.data.current, o = st.data.options, [from] = resolve(), notes = [];
+    const c = st.data.current, o = st.data.options, [from, to] = resolve(), notes = [];
+    if (!o.last_day || to > o.last_day) notes.push(`Отчёт ${MP[mp].title} ${o.last_day ? `содержит данные только по ${ru(o.last_day)}` : 'ещё не содержит данных'}; показатели за выбранный период могут быть неполными. В разделе «Финансы» нажмите «Обновить данные МП», затем обновите дашборд.`);
     if (mp === 'wb' && c.ads_source === 'withheld' && c.ads_withheld) notes.push('Реклама — по удержаниям WB из отчёта реализации: история затрат рекламного кабинета за этот период не загружена (раздел «Аналитика рекламы»).');
     if (c.no_cost_qty > 0) notes.push(`Продано ${fmt(c.no_cost_qty)} шт. товаров без себестоимости — прибыль завышена. Задайте цены в «Товары → Номенклатура и себестоимость».`);
     const t = MP[mp].title;
@@ -201,7 +201,8 @@ window.WBOPSDashboard = (() => {
   // ---------------------------------------------------------------- плитки
   function tileHtml(t) {
     const c = st.data.current, p = st.data.previous;
-    const val = key => (key in c ? c[key] : null), prev = key => (key in p ? p[key] : null);
+    const noReport = !st.data.options.last_day || resolve()[0] > st.data.options.last_day;
+    const val = key => (!t.fixed && noReport ? null : (key in c ? c[key] : null)), prev = key => (key in p ? p[key] : null);
     const money = v => v == null ? null : (t.money ? Math.abs(v) : v);
     let main = '', base, before, unit = '', isPct = false;
     if (t.pctOnly) { base = val(t.pctOnly); before = prev(t.pctOnly); main = `${fmt(base, 2)}<sup>%</sup>`; isPct = true; }

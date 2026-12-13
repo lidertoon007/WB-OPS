@@ -118,6 +118,7 @@ class StreamingCacheTests(unittest.TestCase):
     def test_disk_rows_temp_database_is_removed_when_released(self):
         rows = w.DiskRows([row(1, 1, "2026-10-13")])
         folder = Path(rows._temp.name)
+        self.assertEqual(folder.parent, Path(w.__file__).resolve().parent.parent / ".tmp")
         self.assertTrue(folder.exists())
         self.assertEqual(len(list(rows)), 1)
         del rows
@@ -186,6 +187,18 @@ class LoadAccountTests(unittest.TestCase):
         self.assertEqual(list(rows), CACHE["rows"])
         self.assertEqual(reports, CACHE["reports"])
         self.assertEqual(daily, CACHE["daily"])
+
+    def test_strict_refresh_does_not_save_partial_daily_failure(self):
+        before = (self.cache / f"Кабинет_{D_FROM}_2026-10-27.json").read_bytes()
+        def fail_daily(client, a, b, period="weekly"):
+            if period == "daily":
+                raise RuntimeError("WB unavailable")
+            return self.fake_rows(client, a, b, period)
+        with mock.patch.object(w, "fetch_rows", fail_daily), mock.patch.object(w, "fetch_reports", self.fake_reports), redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(RuntimeError, "WB unavailable"):
+                w.load_account(ACC, D_FROM, date(2026, 11, 2), self.cache, False, strict=True)
+        self.assertEqual((self.cache / f"Кабинет_{D_FROM}_2026-10-27.json").read_bytes(), before)
+        self.assertFalse((self.cache / f"Кабинет_{D_FROM}_2026-11-02.json").exists())
 
 
 if __name__ == "__main__":

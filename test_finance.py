@@ -281,6 +281,22 @@ class FinanceTests(unittest.TestCase):
         self.assertEqual((self.dir / "opiu_all_new.xlsx").read_bytes(), b"new report")
         self.assertFalse((self.dir / "settings.json").exists())
 
+    def test_penalty_runner_publishes_wb_cache_only(self):
+        script = self.dir / "Wildberries" / "wb_finance.py"
+        script.parent.mkdir()
+        script.write_text(
+            "from pathlib import Path\n"
+            "import sys\n"
+            "assert '--refresh-cache-only' in sys.argv and '--no-excel' in sys.argv\n"
+            "Path('Wildberries/cache').mkdir(parents=True)\n"
+            "Path('Wildberries/cache/new.json').write_text('{}')\n"
+            "Path('cost_missing.csv').write_text('must not publish')\n", encoding="utf-8")
+        runner = finance.ReportRunner(self.dir / "status.json")
+        runner.start(self.dir, sys.executable, "penalties")
+        self.assertEqual(self.wait_runner(runner)["status"], "done")
+        self.assertEqual((self.dir / "Wildberries/cache/new.json").read_text(), "{}")
+        self.assertFalse((self.dir / "cost_missing.csv").exists())
+
     def test_timeout_terminates_job_and_keeps_previous_cache(self):
         (self.dir / "opiu_all.py").write_text("import time\ntime.sleep(30)\n", encoding="utf-8")
         runner = finance.ReportRunner(self.dir / "status.json")
@@ -322,6 +338,18 @@ class FinanceTests(unittest.TestCase):
         self.assertEqual(target.read_bytes(), b"old")
         self.assertFalse((self.dir / "opiu_all_second.xlsx").exists())
         self.assertFalse(list(self.dir.glob("*.wbops-new")))
+
+    def test_penalty_refresh_publishes_only_wb_cache(self):
+        stage = self.dir / "staged"
+        (stage / "Wildberries" / "cache").mkdir(parents=True)
+        (stage / "Ozon" / "cache").mkdir(parents=True)
+        (stage / "Wildberries" / "cache" / "wb.json").write_text("new", encoding="utf-8")
+        (stage / "Ozon" / "cache" / "ozon.json").write_text("unrelated", encoding="utf-8")
+        (self.dir / "cost_missing.csv").write_text("keep", encoding="utf-8")
+        finance_worker.publish(stage, self.dir, wb_cache_only=True)
+        self.assertEqual((self.dir / "Wildberries" / "cache" / "wb.json").read_text(), "new")
+        self.assertFalse((self.dir / "Ozon" / "cache" / "ozon.json").exists())
+        self.assertEqual((self.dir / "cost_missing.csv").read_text(), "keep")
 
     def test_linux_limits_and_idle_io_priority(self):
         fake_resource = Namespace(RLIMIT_AS=1, RLIMIT_CPU=2, setrlimit=unittest.mock.Mock())

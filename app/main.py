@@ -3862,7 +3862,7 @@ async def penalties_sync(request: Request) -> dict[str, object]:
     if (payload or {}).get("download"):
         project = finance_project()
         try:
-            start_finance_report(project, "full")
+            start_finance_report(project, "penalties")
         except finance.FinanceError as exc:
             raise HTTPException(409, str(exc)) from exc
         draft_store.audit("finance_update_started", details="full (penalties)")

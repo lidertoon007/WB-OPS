@@ -13,13 +13,17 @@ from __future__ import annotations
 
 import json
 import re
+import sqlite3
+import tempfile
 import threading
 import time
 from collections import defaultdict
+from contextlib import closing
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 from app.services.nomenclature import art_key
+from app.services.wb_cache_stream import iter_cache
 
 MSK = timezone(timedelta(hours=3))
 CACHE_RE = re.compile(r"^(.*)_(\d{4}-\d{2}-\d{2})_(\d{4}-\d{2}-\d{2})\.json$")
@@ -173,51 +177,68 @@ class Penalties:
         # Основной файл — с самой поздней датой «по»; более ранние берём только за дни до его начала
         files = sorted(files, key=lambda x: (x[1], -date.fromisoformat(x[0]).toordinal()), reverse=True)
         main_from = files[0][0]
-        rows, reports, seen = [], {}, set()
-        for i, (d_from, _d_to, path) in enumerate(files):
-            data = json.loads(Path(path).read_text(encoding="utf-8"))
-            for r in data.get("rows") or []:
-                day = str(r.get("rrDate") or "")[:10]
-                if i and day >= main_from:
-                    continue
-                rid = r.get("rrdId")
-                if rid in seen:
-                    continue
-                seen.add(rid)
-                rows.append(r)
-            for rep in data.get("reports") or []:
-                if i and str(rep.get("dateTo") or "")[:10] >= main_from:
-                    continue
-                reports[rep.get("reportId")] = rep
-            del data
-        pen, sales = [], defaultdict(lambda: [None, None, None, 0.0, 0.0])
-        for r in rows:
-            day = str(r.get("rrDate") or "")[:10]
-            op = r.get("sellerOperName") or ""
-            p, ded = _f(r.get("penalty")), _f(r.get("deduction"))
-            base = (r.get("nmId") or 0, r.get("vendorCode") or "", r.get("brandName") or "", r.get("subjectName") or "",
-                    r.get("srid") or "", r.get("reportId") or 0)
-            if p:
-                reason = clean_reason(r.get("bonusTypeName"))
-                pen.append((acc, r.get("rrdId"), day, "penalty", reason, classify(reason)[0], p, *base))
-            if ded:
-                reason = clean_reason(r.get("bonusTypeName"))
-                pen.append((acc, -int(r.get("rrdId") or 0), day, "deduction", reason, classify_deduction(reason), ded, *base))
-            if op in ("Продажа", "Возврат") and r.get("nmId"):
-                sign = 1 if op == "Продажа" else -1
-                s = sales[(day, r.get("nmId"))]
-                s[0], s[1], s[2] = r.get("vendorCode") or s[0], r.get("brandName") or s[1], r.get("subjectName") or s[2]
-                s[3] += sign * _f(r.get("retailAmount"))
-                s[4] += sign * (abs(_f(r.get("quantity"))) or 1)
-        with self.store._connect() as c:
-            for t in ("pen_rows", "pen_sales", "pen_reports"):
-                c.execute(f"DELETE FROM {t} WHERE account=?", (acc,))
-            c.executemany("INSERT OR REPLACE INTO pen_rows VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)", pen)
-            c.executemany("INSERT OR REPLACE INTO pen_sales VALUES (?,?,?,?,?,?,?,?)",
-                          [(acc, d, nm, a or "", b or "", s or "", round(rev, 2), q) for (d, nm), (a, b, s, rev, q) in sales.items()])
-            c.executemany("INSERT OR REPLACE INTO pen_reports VALUES (?,?,?,?,?,?,?)",
-                          [(acc, k, str(v.get("dateFrom") or "")[:10], str(v.get("dateTo") or "")[:10], _f(v.get("penaltySum")),
-                            _f(v.get("deductionSum")), _f(v.get("retailAmountSum"))) for k, v in reports.items() if k])
+        # Build outside the live DB; a corrupt or incomplete source never replaces the old index.
+        # The DB directory is disk-backed in production, unlike the 64 MiB container /tmp.
+        with tempfile.TemporaryDirectory(prefix="penalty-index-", dir=self.store.path.parent) as folder:
+            stage_path = Path(folder) / "index.sqlite"
+            with closing(sqlite3.connect(stage_path)) as stage:
+                stage.execute("PRAGMA cache_size=-2048")
+                stage.executescript("""
+                    CREATE TABLE seen (rid TEXT PRIMARY KEY);
+                    CREATE TABLE penalties (account TEXT, rrd_id INTEGER, rr_date TEXT, kind TEXT,
+                        reason TEXT, grp TEXT, amount REAL, nm_id INTEGER, article TEXT, brand TEXT, subject TEXT,
+                        srid TEXT, report_id INTEGER, PRIMARY KEY(account,rrd_id));
+                    CREATE TABLE sales (day TEXT, nm_id INTEGER, article TEXT, brand TEXT, subject TEXT,
+                        revenue REAL, qty REAL, PRIMARY KEY(day,nm_id));
+                    CREATE TABLE reports (report_id INTEGER PRIMARY KEY, date_from TEXT, date_to TEXT,
+                        penalty_sum REAL, deduction_sum REAL, retail_sum REAL);
+                """)
+                for i, (_, _, path) in enumerate(files):
+                    for kind, r in iter_cache(Path(path)):
+                        if kind == "reports":
+                            if (i and str(r.get("dateTo") or "")[:10] >= main_from) or not r.get("reportId"):
+                                continue
+                            stage.execute("INSERT OR REPLACE INTO reports VALUES (?,?,?,?,?,?)", (
+                                r["reportId"], str(r.get("dateFrom") or "")[:10], str(r.get("dateTo") or "")[:10],
+                                _f(r.get("penaltySum")), _f(r.get("deductionSum")), _f(r.get("retailAmountSum"))))
+                            continue
+                        day = str(r.get("rrDate") or "")[:10]
+                        if i and day >= main_from:
+                            continue
+                        rid = r.get("rrdId")
+                        if not stage.execute("INSERT OR IGNORE INTO seen VALUES (?)", (json.dumps(rid),)).rowcount:
+                            continue
+                        op = r.get("sellerOperName") or ""
+                        p, ded = _f(r.get("penalty")), _f(r.get("deduction"))
+                        base = (r.get("nmId") or 0, r.get("vendorCode") or "", r.get("brandName") or "",
+                                r.get("subjectName") or "", r.get("srid") or "", r.get("reportId") or 0)
+                        if p or ded:
+                            reason = clean_reason(r.get("bonusTypeName"))
+                            if p:
+                                stage.execute("INSERT OR REPLACE INTO penalties VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                                              (acc, rid, day, "penalty", reason, classify(reason)[0], p, *base))
+                            if ded:
+                                stage.execute("INSERT OR REPLACE INTO penalties VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                                              (acc, -int(rid or 0), day, "deduction", reason, classify_deduction(reason), ded, *base))
+                        if op in ("Продажа", "Возврат") and r.get("nmId"):
+                            sign = 1 if op == "Продажа" else -1
+                            stage.execute("INSERT INTO sales VALUES (?,?,?,?,?,?,?) ON CONFLICT(day,nm_id) DO UPDATE SET "
+                                "article=CASE WHEN excluded.article<>'' THEN excluded.article ELSE sales.article END, "
+                                "brand=CASE WHEN excluded.brand<>'' THEN excluded.brand ELSE sales.brand END, "
+                                "subject=CASE WHEN excluded.subject<>'' THEN excluded.subject ELSE sales.subject END, "
+                                "revenue=sales.revenue+excluded.revenue, qty=sales.qty+excluded.qty", (
+                                    day, r["nmId"], r.get("vendorCode") or "", r.get("brandName") or "",
+                                    r.get("subjectName") or "", sign * _f(r.get("retailAmount")),
+                                    sign * (abs(_f(r.get("quantity"))) or 1)))
+                stage.commit()
+            with self.store._connect() as c:
+                c.execute("ATTACH DATABASE ? AS stage", (str(stage_path),))
+                c.create_function("penalty_round", 1, lambda value: round(value, 2))
+                for t in ("pen_rows", "pen_sales", "pen_reports"):
+                    c.execute(f"DELETE FROM {t} WHERE account=?", (acc,))
+                c.execute("INSERT INTO pen_rows SELECT * FROM stage.penalties")
+                c.execute("INSERT INTO pen_sales SELECT ?,day,nm_id,article,brand,subject,penalty_round(revenue),qty FROM stage.sales", (acc,))
+                c.execute("INSERT INTO pen_reports SELECT ?,report_id,date_from,date_to,penalty_sum,deduction_sum,retail_sum FROM stage.reports", (acc,))
 
     # ------------------------------------------------------------------ выборка
     def _fbs_links(self, srids: set) -> dict:
