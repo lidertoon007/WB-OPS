@@ -78,6 +78,8 @@ class ProductionAccessTests(unittest.TestCase):
         cls.env.stop()
         from app.config import get_settings
         get_settings.cache_clear()
+        import app.main
+        importlib.reload(app.main)
         cls.temp.cleanup()
 
     def test_proxy_cannot_be_owner_and_authenticated_admin_can_manage_users(self):

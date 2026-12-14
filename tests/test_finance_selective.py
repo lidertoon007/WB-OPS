@@ -6,7 +6,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-spec = importlib.util.spec_from_file_location('opiu_selective', Path(__file__).parent / 'opiu/opiu_all.py')
+spec = importlib.util.spec_from_file_location('opiu_selective', Path(__file__).resolve().parent.parent / 'opiu/opiu_all.py')
 m = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(m)
 
@@ -43,7 +43,7 @@ class MarketplaceScopeTest(unittest.TestCase):
         import ast
         from types import SimpleNamespace
         from unittest.mock import Mock
-        source=Path(__file__).parent.joinpath('app/main.py').read_text(encoding='utf-8')
+        source=Path(__file__).resolve().parent.parent.joinpath('app/main.py').read_text(encoding='utf-8')
         tree=ast.parse(source)
         fn=next(n for n in tree.body if isinstance(n,ast.AsyncFunctionDef) and n.name=='finance_update')
         fn.decorator_list=[]
@@ -68,14 +68,14 @@ class BootstrapTest(unittest.TestCase):
         import sys
         with tempfile.TemporaryDirectory() as folder:
             root=Path(folder)
-            shutil.copy2(Path(__file__).parent/'opiu/opiu_all.py',root/'opiu_all.py')
+            shutil.copy2(Path(__file__).resolve().parent.parent/'opiu/opiu_all.py',root/'opiu_all.py')
             report=root/'opiu_all_existing.xlsx'; report.write_bytes(b'previous report')
             for mp in m.MARKETPLACES:
                 script=root/mp['script']; script.parent.mkdir()
                 (root/mp['config']).write_text(json.dumps({'accounts':[{'name':'shop'}]}))
                 script.write_text("import sys,json,pathlib\nassert '--from-cache' in sys.argv\nassert 'Ozon' not in str(pathlib.Path(__file__))\npathlib.Path(sys.argv[sys.argv.index('--dump')+1]).write_text(json.dumps({'marketplace':'stub','months':['2026-01'],'cabinets':{'shop':{'rows':[]}}}))\n")
             env=dict(os.environ,PYTHONIOENCODING='utf-8')
-            result=subprocess.run([sys.executable,str(Path(__file__).parent/'scripts/bootstrap_finance_snapshots.py')],cwd=root,env=env,capture_output=True,text=True,encoding='utf-8')
+            result=subprocess.run([sys.executable,str(Path(__file__).resolve().parent.parent/'scripts/bootstrap_finance_snapshots.py')],cwd=root,env=env,capture_output=True,text=True,encoding='utf-8')
             self.assertEqual(result.returncode,0,result.stdout+result.stderr)
             self.assertEqual(report.read_bytes(),b'previous report')
             self.assertEqual({p.name for p in (root/'cache/normalized').glob('*.json')},{'wb_month.json','wb_day.json','ym_month.json','ym_day.json'})

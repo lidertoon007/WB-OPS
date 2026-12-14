@@ -693,7 +693,7 @@ const tick=()=>new Promise(resolve=>setImmediate(resolve));
 })().catch(error=>{console.error(error);process.exitCode=1;});
 """
         result = subprocess.run([shutil.which("node"), "-"], input=script, text=True, encoding="utf-8",
-                                capture_output=True, cwd=Path(__file__).parent, timeout=20)
+                                capture_output=True, cwd=Path(__file__).resolve().parent.parent, timeout=20)
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_preview_can_be_confirmed_by_another_worker_once(self):
@@ -1449,7 +1449,7 @@ function filter(root,name,value) {
 })().catch(error=>{console.error(error);process.exitCode=1;});
 """
         result = subprocess.run([shutil.which("node"), "-"], input=script, text=True, encoding="utf-8",
-                                capture_output=True, cwd=Path(__file__).parent, timeout=20)
+                                capture_output=True, cwd=Path(__file__).resolve().parent.parent, timeout=20)
         self.assertEqual(result.returncode, 0, result.stderr)
 
 

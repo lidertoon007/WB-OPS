@@ -5,7 +5,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 const {test} = require('node:test');
 
-const source = fs.readFileSync(path.join(__dirname, 'app/static/transfer.js'), 'utf8');
+const source = fs.readFileSync(path.join(__dirname, '../app/static/transfer.js'), 'utf8');
 const begin = source.indexOf('  function drawPhotoForm() {');
 const end = source.indexOf('  function drawForm() {', begin);
 assert(begin >= 0 && end > begin);

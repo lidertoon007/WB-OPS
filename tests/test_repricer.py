@@ -378,7 +378,7 @@ class RepricerApiTests(unittest.TestCase):
         response = client.get("/repricer")
         self.assertEqual(response.status_code, 200)
         self.assertIn('<span>Цены</span>', response.text)
-        javascript = (Path(__file__).parent / "app/static/repricer.js").read_text(encoding="utf-8")
+        javascript = (Path(__file__).resolve().parent.parent / "app/static/repricer.js").read_text(encoding="utf-8")
         for text in ("Артикул", "Цена сейчас", "Цена до скидки", "Цена после скидки", "Добавить строку", "Запустить все готовые", "shablon_cen_wb.xlsx"):
             self.assertIn(text, javascript)
         for text in ("Маржа", "СПП", "ступен", "role=\"tab\""):
@@ -491,18 +491,18 @@ global.fetch = async (url, opt = {}) => {
   assert.equal(saved.rows.length, 1); assert.equal(saved.rows[0].article, ''); assert.equal(saved.job, null);
 })().catch(error => { console.error(error); process.exitCode = 1; });
 """
-        result = subprocess.run(["node", "-e", script], cwd=Path(__file__).parent, capture_output=True, text=True, timeout=20)
+        result = subprocess.run(["node", "-e", script], cwd=Path(__file__).resolve().parent.parent, capture_output=True, text=True, timeout=20)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_local_launcher_checks_health_before_environment_and_uvicorn_start(self):
-        launcher = (Path(__file__).parent / "start_wb_ops.bat").read_text(encoding="utf-8")
+        launcher = (Path(__file__).resolve().parent.parent / "start_wb_ops.bat").read_text(encoding="utf-8")
         health = launcher.index("http://127.0.0.1:8000/health")
         environment = launcher.index('if not exist ".venv\\Scripts\\python.exe"')
         launch = launcher.index("-m uvicorn app.main:app")
         self.assertLess(health, environment)
         self.assertLess(environment, launch)
         preflight = launcher[health:environment]
-        for text in ("-TimeoutSec 2", "StatusCode -eq 200", "if not errorlevel 1", "exit /b 0", "Повторный запуск не требуется"):
+        for text in ("-TimeoutSec 2", "StatusCode -eq 200", "if not errorlevel 1", "exit /b 0", "Открываю панель в браузере"):
             self.assertIn(text, preflight)
         self.assertIn('-m pip install -q -e .', launcher)
         self.assertIn('--host 127.0.0.1 --port 8000', launcher)

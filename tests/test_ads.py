@@ -234,7 +234,7 @@ class AdsTests(unittest.TestCase):
                       ("ИП Нгуен", 10, "2026-11-13T23:59:00+03:00", 1, "Реклама", 0, "Баланс"))
             c.execute("INSERT INTO ads_upd VALUES (?,?,?,?,?,?,?)",
                       ("ИП Нгуен", 10, D1 + "T12:00:00+03:00", 2, "Реклама", 1_407_218, "Кэшбэк"))
-        future = "2026-12-13T21:00:00Z"
+        future = "2099-12-13T21:00:00Z"
         self.ads._record_promo_snapshot("ИП Нгуен", {"cashbacks": [{"sum": 197_210, "expiration_date": future}]})
         current = self.ads.spend("2026-11-13", "2026-11-26", "ИП Нгуен")
         self.assertEqual((current["promo_granted_total"], current["promo_spent_total"],
